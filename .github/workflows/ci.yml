@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Tests & WASM Budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (native)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Clippy (WASM target)
+        run: cargo clippy --target wasm32-unknown-unknown --features wasm --lib -- -D warnings
+
+      - name: Run unit and round-trip integration tests
+        run: cargo test --all-targets
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin nimer-cad-solids
+
+      - name: Build release WASM module and enforce 300 KB gzip budget
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --features wasm --lib
+          WASM_FILE="target/wasm32-unknown-unknown/release/nimer_cad_solids.wasm"
+          RAW_BYTES=$(wc -c < "$WASM_FILE")
+          GZ_BYTES=$(gzip -9 -c "$WASM_FILE" | wc -c)
+          echo "Raw WASM size: ${RAW_BYTES} bytes"
+          echo "Gzipped (-9) WASM size: ${GZ_BYTES} bytes"
+          if [ "$GZ_BYTES" -gt 307200 ]; then
+            echo "::error::Compressed WASM size (${GZ_BYTES} B) exceeds 300 KB (307200 B) budget!"
+            exit 1
+          fi
