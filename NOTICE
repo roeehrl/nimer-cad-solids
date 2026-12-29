@@ -1,0 +1,15 @@
+nimer-cad-solids
+Copyright 2026 The Nimer Project Contributors
+
+This project is an independent open-source software implementation licensed under
+the Apache License, Version 2.0 (see LICENSE).
+
+This project is not affiliated with, sponsored by, or endorsed by any third-party
+CAD or BIM software vendor. All product names, file format names, and registered
+trademarks mentioned in technical documentation belong to their respective owners.
+
+Direct runtime dependencies are permissively licensed (MIT / Apache-2.0):
+  - robust (MIT / Apache-2.0)
+  - serde (MIT / Apache-2.0)
+  - serde_json (MIT / Apache-2.0)
+  - wasm-bindgen (MIT / Apache-2.0, optional)
