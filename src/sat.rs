@@ -1,4 +1,4 @@
-use crate::decode::decode_entity_record;
+use crate::decode::{decode_entity_record_with_ctx, DecodeContext};
 use crate::error::SolidError;
 use crate::model::{AcisDocument, AcisHeader, RecordToken, StreamFormat};
 use crate::report::FileReport;
@@ -126,6 +126,26 @@ fn read_counted_or_plain_string(chars: &[char], idx: &mut usize) -> String {
             return out;
         }
     }
+    // Support bare `<len> <text>` counted strings in SAT header line 2
+    // (e.g. `9 Reference 20 ASM 232.6.0.65535 NT 24 Wed Sep  9 17:32:36 2026`).
+    if chars[*idx].is_ascii_digit() {
+        let save = *idx;
+        let start_num = *idx;
+        while *idx < chars.len() && chars[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        if *idx < chars.len() && chars[*idx] == ' ' {
+            let len_str: String = chars[start_num..*idx].iter().collect();
+            if let Ok(count) = len_str.parse::<usize>() {
+                *idx += 1; // skip single separator space
+                let end = (*idx + count).min(chars.len());
+                let out: String = chars[*idx..end].iter().collect();
+                *idx = end;
+                return out;
+            }
+        }
+        *idx = save;
+    }
     let start = *idx;
     while *idx < chars.len() && !chars[*idx].is_whitespace() {
         *idx += 1;
@@ -166,36 +186,58 @@ fn read_sat_internal(
     let num_entities: usize = l1_parts.next().and_then(|t| t.parse().ok()).unwrap_or(1);
     let flags: u32 = l1_parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
 
-    // Line 2: `@len product_id @len acis_version @len date`
-    let line2 = lines.next().ok_or_else(|| SolidError::Parse {
-        offset: 1,
-        message: "missing SAT header line 2 (product/version/date)".to_string(),
-    })?;
-    let l2_chars: Vec<char> = line2.chars().collect();
-    let mut c2 = 0usize;
-    let product_id = read_counted_or_plain_string(&l2_chars, &mut c2);
-    let acis_version = read_counted_or_plain_string(&l2_chars, &mut c2);
-    let date = read_counted_or_plain_string(&l2_chars, &mut c2);
-    if acis_version.starts_with("ASM") {
-        is_asm = true;
-    }
+    // Legacy ACIS v106 SAT omits header lines 2 and 3 and begins records immediately on line 2.
+    let mut header_lines_consumed = 1usize;
+    let line2_opt = lines.next();
+    let is_v106_headerless = line2_opt.is_some_and(|l2| {
+        let t = l2.trim_start();
+        t.contains('#') || t.starts_with("body ") || t.starts_with('-')
+    });
 
-    // Line 3: `<mm_per_unit> <resabs> <resnor>` (or 2 floats `<resabs> <resnor>` in very old SAT)
-    let line3 = lines.next().ok_or_else(|| SolidError::Parse {
-        offset: 2,
-        message: "missing SAT header line 3 (units/resabs/resnor)".to_string(),
-    })?;
-    let l3_nums: Vec<f64> = line3
-        .split_whitespace()
-        .filter_map(|t| t.parse::<f64>().ok())
-        .collect();
-    let (mm_per_unit, resabs, resnor) = match l3_nums.as_slice() {
-        [u, ra, rn, ..] => (*u, ra.abs(), rn.abs()),
-        [ra, rn] => (1.0, ra.abs(), rn.abs()),
-        _ => (1.0, 1.0e-6, 1.0e-10),
+    let (product_id, acis_version, date, mm_per_unit, resabs, resnor) = if is_v106_headerless {
+        (
+            String::new(),
+            format!("ACIS {version}"),
+            String::new(),
+            1.0,
+            1.0e-6,
+            1.0e-10,
+        )
+    } else {
+        // Line 2: `@len product_id @len acis_version @len date` (or bare `<len> ...`)
+        let line2 = line2_opt.ok_or_else(|| SolidError::Parse {
+            offset: 1,
+            message: "missing SAT header line 2 (product/version/date)".to_string(),
+        })?;
+        header_lines_consumed += 1;
+        let l2_chars: Vec<char> = line2.chars().collect();
+        let mut c2 = 0usize;
+        let product_id = read_counted_or_plain_string(&l2_chars, &mut c2);
+        let acis_version = read_counted_or_plain_string(&l2_chars, &mut c2);
+        let date = read_counted_or_plain_string(&l2_chars, &mut c2);
+        if acis_version.starts_with("ASM") {
+            is_asm = true;
+        }
+
+        // Line 3: `<mm_per_unit> <resabs> <resnor>` (or 2 floats `<resabs> <resnor>` in very old SAT)
+        let line3 = lines.next().ok_or_else(|| SolidError::Parse {
+            offset: 2,
+            message: "missing SAT header line 3 (units/resabs/resnor)".to_string(),
+        })?;
+        header_lines_consumed += 1;
+        let l3_nums: Vec<f64> = line3
+            .split_whitespace()
+            .filter_map(|t| t.parse::<f64>().ok())
+            .collect();
+        let (mm_per_unit, resabs, resnor) = match l3_nums.as_slice() {
+            [u, ra, rn, ..] => (*u, ra.abs(), rn.abs()),
+            [ra, rn] => (1.0, ra.abs(), rn.abs()),
+            _ => (1.0, 1.0e-6, 1.0e-10),
+        };
+        (product_id, acis_version, date, mm_per_unit, resabs, resnor)
     };
 
-    // Reconstruct the body section after line 3 from `input` by skipping 3 non-empty lines
+    // Reconstruct the body section from `input` by skipping consumed header non-empty lines
     let mut non_empty_seen = 0usize;
     let mut body_byte_start = 0usize;
     for line in input.split_inclusive('\n') {
@@ -203,7 +245,7 @@ fn read_sat_internal(
             non_empty_seen += 1;
         }
         body_byte_start += line.len();
-        if non_empty_seen == 3 {
+        if non_empty_seen == header_lines_consumed {
             break;
         }
     }
@@ -247,14 +289,16 @@ fn read_sat_internal(
 
     let mut doc = AcisDocument::new(header);
     doc.records.reserve(entries.len());
+    let mut ctx = DecodeContext::new(version, false);
 
     for (id, slot) in entries.into_iter().enumerate() {
         if let Some((type_name, tokens)) = slot {
-            let rec = decode_entity_record(id, &type_name, &tokens, version, &mut report)?;
+            let rec =
+                decode_entity_record_with_ctx(id, &type_name, &tokens, &mut ctx, &mut report)?;
             doc.records.push(rec);
         } else {
             // Keep sparse slot placeholder if explicit indices skipped a number
-            let rec = decode_entity_record(id, "null-slot", &[], version, &mut report)?;
+            let rec = decode_entity_record_with_ctx(id, "null-slot", &[], &mut ctx, &mut report)?;
             doc.records.push(rec);
         }
     }

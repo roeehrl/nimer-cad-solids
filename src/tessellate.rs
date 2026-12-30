@@ -344,41 +344,34 @@ pub fn tessellate_body(
                     face_record_ids.push(fid);
                 }
             }
-            Ok(_) | Err(_) => {
+            Ok(_) => {
                 // Honest stored-wireframe & edge-loop fallback.
                 faces_failed += 1;
-                let reason = match tessellate_single_face_err_reason(doc, face) {
-                    Some(r) => r,
-                    None => "trimming or surface evaluation failed".to_string(),
-                };
-                let mut fallback_polys: Vec<Vec<[f64; 3]>> = face.stored_wireframe.clone();
-                if fallback_polys.is_empty() {
-                    let mut lids = Vec::new();
-                    collect_chain_ids(
-                        doc,
-                        face.loop_ref,
-                        |k| match k {
-                            EntityKind::Loop(lp) => lp.next_loop,
-                            _ => None,
-                        },
-                        &mut lids,
-                    );
-                    for lp_id in lids {
-                        if let Some(EntityKind::Loop(lp)) = doc.get(Some(lp_id)).map(|r| &r.kind) {
-                            if let Some(c0) = lp.coedge {
-                                let poly = extract_coedge_chain_polyline(
-                                    doc,
-                                    c0,
-                                    &edge_cache,
-                                    &local_vertices,
-                                );
-                                if poly.len() >= 2 {
-                                    fallback_polys.push(poly);
-                                }
-                            }
-                        }
-                    }
-                }
+                let reason = tessellate_single_face_err_reason(doc, face)
+                    .unwrap_or_else(|| "face triangulation produced 0 triangles".to_string());
+                let fallback_polys =
+                    collect_face_fallback_polylines(doc, face, &edge_cache, &local_vertices);
+                let polyline_count = fallback_polys.len();
+                wireframe_polylines.extend(fallback_polys);
+                wireframe_fallbacks.push(FaceFallbackReport {
+                    face_record_id: fid,
+                    reason: reason.clone(),
+                    polyline_count,
+                    message_he: format!(
+                        "משטח #{fid} לא רושת בשלמותו ({reason}) — מוצגת שלדת הקווים השמורה ({polyline_count} קווים)"
+                    ),
+                    message_en: format!(
+                        "Face #{fid} could not be triangulated ({reason}) — showing stored wireframe fallback ({polyline_count} polylines)"
+                    ),
+                });
+            }
+            Err(err) => {
+                // Honest stored-wireframe & edge-loop fallback.
+                faces_failed += 1;
+                let reason =
+                    tessellate_single_face_err_reason(doc, face).unwrap_or_else(|| err.to_string());
+                let fallback_polys =
+                    collect_face_fallback_polylines(doc, face, &edge_cache, &local_vertices);
                 let polyline_count = fallback_polys.len();
                 wireframe_polylines.extend(fallback_polys);
                 wireframe_fallbacks.push(FaceFallbackReport {
@@ -539,6 +532,38 @@ struct FaceTessOutput {
     triangles: Vec<[u32; 3]>,
     normals: Vec<[[f64; 3]; 3]>,
     uvs: Vec<[[f64; 2]; 3]>,
+}
+
+fn collect_face_fallback_polylines(
+    doc: &AcisDocument,
+    face: &FaceData,
+    edge_cache: &HashMap<usize, DiscretizedEdge>,
+    local_vertices: &[[f64; 3]],
+) -> Vec<Vec<[f64; 3]>> {
+    let mut fallback_polys: Vec<Vec<[f64; 3]>> = face.stored_wireframe.clone();
+    if fallback_polys.is_empty() {
+        let mut lids = Vec::new();
+        collect_chain_ids(
+            doc,
+            face.loop_ref,
+            |k| match k {
+                EntityKind::Loop(lp) => lp.next_loop,
+                _ => None,
+            },
+            &mut lids,
+        );
+        for lp_id in lids {
+            if let Some(EntityKind::Loop(lp)) = doc.get(Some(lp_id)).map(|r| &r.kind) {
+                if let Some(c0) = lp.coedge {
+                    let poly = extract_coedge_chain_polyline(doc, c0, edge_cache, local_vertices);
+                    if poly.len() >= 2 {
+                        fallback_polys.push(poly);
+                    }
+                }
+            }
+        }
+    }
+    fallback_polys
 }
 
 fn tessellate_single_face_err_reason(doc: &AcisDocument, face: &FaceData) -> Option<String> {
@@ -750,17 +775,37 @@ fn resolve_edge_curve_interval(
             });
         }
 
-        // Open edge with inline parameters: pick sign convention (`(p0, p1)` vs `(-p0, -p1)` vs `(p1, p0)`)
-        // whose evaluated endpoints match `(p_start, p_end)` closest!
-        let candidates = [(p0, p1), (-p0, -p1), (p1, p0), (-p1, -p0)];
+        // Open edge with inline parameters: first check `(p0, p1)` honoring `edge.sense`
+        // (essential for 180° semicircles where `(p0, p1)` and `(-p0, -p1)` share antipodal endpoints!).
+        let want_dir = if edge.sense == Sense::Forward {
+            1.0
+        } else {
+            -1.0
+        };
+        let end_tol = 1e-3 * (1.0 + dist3(p_start, p_end)).max(1.0);
+        if (p1 - p0).signum() == want_dir || (p1 - p0).abs() <= 1e-12 {
+            if let (Ok(sa), Ok(sb)) = (eval_curve(curve, p0), eval_curve(curve, p1)) {
+                if dist3(sa.pos, p_start) + dist3(sb.pos, p_end) <= end_tol {
+                    return Ok((p0, p1));
+                }
+            }
+        }
+        // Fallback: pick sign convention (`(p0, p1)` vs `(-p0, -p1)` vs `(p1, p0)` vs `(-p1, -p0)`)
+        // whose evaluated endpoints match `(p_start, p_end)` closest (preferring matching `edge.sense` on ties).
+        let candidates = [(p0, p1), (p1, p0), (-p0, -p1), (-p1, -p0)];
         let mut best = (p0, p1);
         let mut best_err = f64::INFINITY;
+        let mut best_dir_ok = false;
         for &(ta, tb) in &candidates {
             if let (Ok(sa), Ok(sb)) = (eval_curve(curve, ta), eval_curve(curve, tb)) {
                 let err = dist3(sa.pos, p_start) + dist3(sb.pos, p_end);
-                if err < best_err {
+                let dir_ok = (tb - ta).signum() == want_dir;
+                let better = err + 1e-9 < best_err
+                    || ((err - best_err).abs() <= 1e-9 && dir_ok && !best_dir_ok);
+                if better {
                     best_err = err;
                     best = (ta, tb);
+                    best_dir_ok = dir_ok;
                 }
             }
         }
@@ -860,16 +905,21 @@ fn tessellate_single_face(
         ));
     }
 
-    // Partition loops into circumferential periodic-winding loops (`|delta_v| > PI` or `|delta_u| > PI`)
-    // vs ordinary closed planar-like UV loops (`|delta_u| < PI && |delta_v| < PI`).
+    // Partition loops into circumferential periodic-winding loops:
+    // - `v_periodic_loops`: `|delta_v| > PI` (cylinders, cones, spheres, major-ring torus bands)
+    // - `u_periodic_loops`: `|delta_u| > PI` (minor-ring torus bands / pipe elbows)
+    // vs ordinary closed planar-like UV loops (`|delta_u| <= PI && |delta_v| <= PI`).
     let mut v_periodic_loops: Vec<ProjectedLoop> = Vec::new();
+    let mut u_periodic_loops: Vec<ProjectedLoop> = Vec::new();
     let mut standard_loops: Vec<Vec<UvVertex>> = Vec::new();
 
     for mut pl in proj_loops {
-        if (dom.v_period.is_some() && pl.delta_v.abs() > PI)
-            || (dom.u_period.is_some() && pl.delta_u.abs() > PI && pl.delta_v.abs() > PI)
-        {
+        let is_v_per = dom.v_period.is_some() && pl.delta_v.abs() > PI;
+        let is_u_per = dom.u_period.is_some() && pl.delta_u.abs() > PI;
+        if is_v_per {
             v_periodic_loops.push(pl);
+        } else if is_u_per {
+            u_periodic_loops.push(pl);
         } else {
             // Drop trailing wrap-around vertex if it duplicates the first UV vertex
             if pl.vertices.len() > 3
@@ -889,6 +939,14 @@ fn tessellate_single_face(
             surf,
             face.sense,
             &v_periodic_loops,
+            &standard_loops,
+            opts,
+            local_vertices,
+        )?]
+    } else if !u_periodic_loops.is_empty() {
+        vec![build_periodic_u_band_region(
+            surf,
+            &u_periodic_loops,
             &standard_loops,
             opts,
             local_vertices,
@@ -1050,7 +1108,17 @@ fn project_loop_to_uv(
                             }
                         }
                     }
-                    p_uv
+                    // Sanity check: confirm pcurve UV evaluates accurately to `pt3d`; otherwise project 3D point directly.
+                    // Never scale tolerance proportionally to large world offsets (e.g. 1e7 mm coordinates on a small fillet!).
+                    let pc_err = eval_surface(surf, p_uv[0], p_uv[1])
+                        .map(|s| dist3(s.pos, pt3d))
+                        .unwrap_or(f64::INFINITY);
+                    let pos_tol = (1e-4 * (1.0 + len3(pt3d) * 1e-8)).min(1e-2);
+                    if pc_err <= pos_tol {
+                        p_uv
+                    } else {
+                        project_point_to_surface_uv(surf, pt3d, last_uv)?
+                    }
                 } else {
                     project_point_to_surface_uv(surf, pt3d, last_uv)?
                 }
@@ -1285,6 +1353,138 @@ fn build_periodic_v_band_region(
     Ok((outer, holes))
 }
 
+/// Bridges 2 `u`-periodic loops (`|Δu| ≈ 2π`, e.g., minor-tube circular ends of a torus elbow)
+/// into a single simple closed 2D UV polygon sharing identical 3D vertices along the virtual seam.
+fn build_periodic_u_band_region(
+    surf: &EntityKind,
+    u_loops: &[ProjectedLoop],
+    hole_candidates: &[Vec<UvVertex>],
+    opts: &TessellationOptions,
+    local_vertices: &mut Vec<[f64; 3]>,
+) -> Result<(Vec<UvVertex>, Vec<Vec<UvVertex>>), SolidError> {
+    if u_loops.len() < 2 {
+        return Err(SolidError::InvalidGeometry(
+            "single u-periodic loop on surface without pole singularity".to_string(),
+        ));
+    }
+
+    let normalize_increasing_u = |pl: &ProjectedLoop| -> Vec<UvVertex> {
+        let mut pts = pl.vertices.clone();
+        if pl.delta_u < 0.0 {
+            pts.reverse();
+        }
+        pts
+    };
+
+    let mut r0 = normalize_increasing_u(&u_loops[0]);
+    let mut r1 = normalize_increasing_u(&u_loops[1]);
+
+    // Unwrap r1's v relative to r0's v if torus v is periodic
+    let avg_v0 = r0.iter().map(|p| p.uv[1]).sum::<f64>() / (r0.len() as f64);
+    let avg_v1_raw = r1.iter().map(|p| p.uv[1]).sum::<f64>() / (r1.len() as f64);
+    let avg_v1 = unwrap_periodic_angle(avg_v1_raw, avg_v0, TAU);
+    let v_shift = avg_v1 - avg_v1_raw;
+    for p in &mut r1 {
+        p.uv[1] += v_shift;
+    }
+    if avg_v0 > avg_v1 {
+        std::mem::swap(&mut r0, &mut r1);
+    }
+
+    // Rotate `r1`'s cyclic start so `r1[0].uv[0]` is closest to `r0[0].uv[0]`
+    let target_u0 = r0[0].uv[0];
+    let ring_len = r1.len() - 1;
+    if ring_len >= 2 {
+        let mut best_k = 0usize;
+        let mut best_diff = f64::INFINITY;
+        for (k, item) in r1.iter().enumerate().take(ring_len) {
+            let wrapped = unwrap_periodic_angle(item.uv[0], target_u0, TAU);
+            let diff = (wrapped - target_u0).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_k = k;
+            }
+        }
+        let mut rotated = Vec::with_capacity(ring_len + 1);
+        let mut prev_u = unwrap_periodic_angle(r1[best_k].uv[0], target_u0, TAU);
+        for step in 0..=ring_len {
+            let src = r1[(best_k + step) % ring_len];
+            let u = if step == 0 {
+                prev_u
+            } else {
+                let nu = unwrap_periodic_angle(src.uv[0], prev_u, TAU);
+                prev_u = if nu >= prev_u { nu } else { nu + TAU };
+                prev_u
+            };
+            rotated.push(UvVertex {
+                uv: [u, src.uv[1]],
+                v3d: src.v3d,
+            });
+        }
+        r1 = rotated;
+    }
+
+    let v_low_end = r0.last().unwrap().uv[1];
+    let v_high_end = r1.last().unwrap().uv[1];
+    let u_left = r0[0].uv[0];
+    let u_right = r0.last().unwrap().uv[0];
+
+    let seam_subdivs = (((v_high_end - v_low_end).abs() / opts.angle_tol_rad.max(0.05)).ceil()
+        as usize)
+        .clamp(1, opts.max_subdivisions);
+
+    let mut seam_mid_v3ds: Vec<(f64, u32)> = Vec::new();
+    for s in 1..seam_subdivs {
+        let f = (s as f64) / (seam_subdivs as f64);
+        let u_m = r0[0].uv[0] + f * (r1[0].uv[0] - r0[0].uv[0]);
+        let v_m = r0[0].uv[1] + f * (r1[0].uv[1] - r0[0].uv[1]);
+        let sample = eval_surface(surf, u_m, v_m)?;
+        let idx = local_vertices.len() as u32;
+        local_vertices.push(sample.pos);
+        seam_mid_v3ds.push((f, idx));
+    }
+
+    let mut outer = Vec::with_capacity(r0.len() + r1.len() + seam_mid_v3ds.len() * 2);
+    outer.extend_from_slice(&r0);
+    for &(f, mid_v3d) in &seam_mid_v3ds {
+        let u_r = u_right + f * (r1.last().unwrap().uv[0] - u_right);
+        let v_r = v_low_end + f * (v_high_end - v_low_end);
+        outer.push(UvVertex {
+            uv: [u_r, v_r],
+            v3d: mid_v3d,
+        });
+    }
+    for v in r1.iter().rev() {
+        outer.push(*v);
+    }
+    for &(f, mid_v3d) in seam_mid_v3ds.iter().rev() {
+        let u_l = u_left + f * (r1[0].uv[0] - u_left);
+        let v_l = r0[0].uv[1] + f * (r1[0].uv[1] - r0[0].uv[1]);
+        outer.push(UvVertex {
+            uv: [u_l, v_l],
+            v3d: mid_v3d,
+        });
+    }
+
+    let u_mid_band = 0.5 * (u_left + u_right);
+    let mut holes = Vec::with_capacity(hole_candidates.len());
+    for h in hole_candidates {
+        let h_u_avg = h.iter().map(|p| p.uv[0]).sum::<f64>() / (h.len() as f64);
+        let target_avg = unwrap_periodic_angle(h_u_avg, u_mid_band, TAU);
+        let shift = target_avg - h_u_avg;
+        holes.push(
+            h.iter()
+                .map(|p| UvVertex {
+                    uv: [p.uv[0] + shift, p.uv[1]],
+                    v3d: p.v3d,
+                })
+                .collect(),
+        );
+    }
+
+    Ok((outer, holes))
+}
+
 fn determine_sphere_cap_pole(
     pl: &ProjectedLoop,
     surf: &EntityKind,
@@ -1398,9 +1598,19 @@ fn generate_interior_steiner_points(
         return Vec::new();
     }
 
-    let (nu, nv) = estimate_surface_grid_steps(surf, [u_min, u_max], [v_min, v_max], opts);
+    let (mut nu, mut nv) = estimate_surface_grid_steps(surf, [u_min, u_max], [v_min, v_max], opts);
     if nu <= 1 && nv <= 1 {
         return Vec::new();
+    }
+    // Bound interior Steiner density so large world-coordinate patches stay fast and crisp.
+    while nu * nv > 1024 && (nu > 4 || nv > 4) {
+        if nu >= nv && nu > 4 {
+            nu = (nu * 3 / 4).max(4);
+        } else if nv > 4 {
+            nv = (nv * 3 / 4).max(4);
+        } else {
+            break;
+        }
     }
 
     let du = du_span / (nu as f64);

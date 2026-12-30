@@ -924,8 +924,8 @@ pub fn write_sat(doc: &AcisDocument) -> Result<(String, FileReport), SolidError>
                     fmt_vec3(c.axis),
                     fmt_vec3(c.major_axis),
                     fmt_f64(c.radius_ratio),
-                    fmt_f64(c.cos_angle),
                     fmt_f64(c.sin_angle),
+                    fmt_f64(c.cos_angle),
                     fmt_f64(c.u_scale),
                     if c.reverse_v {
                         "reverse_v"
@@ -1170,14 +1170,12 @@ fn write_sat_token(out: &mut String, tok: &RecordToken) -> Result<(), SolidError
 
 struct SabWriter {
     buf: Vec<u8>,
-    ident_map: HashMap<String, u16>,
 }
 
 impl SabWriter {
     fn new(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
-            ident_map: HashMap::new(),
         }
     }
 
@@ -1216,18 +1214,11 @@ impl SabWriter {
     }
 
     fn tag_ident(&mut self, name: &str) {
-        if let Some(&idx) = self.ident_map.get(name) {
-            self.push_u8(TAG_SHORT_IDENT);
-            self.push_u16(idx);
-        } else {
-            let bytes = name.as_bytes();
-            let len = bytes.len().min(255);
-            self.push_u8(TAG_IDENT);
-            self.push_u8(len as u8);
-            self.buf.extend_from_slice(&bytes[..len]);
-            let next_idx = self.ident_map.len() as u16;
-            self.ident_map.insert(name.to_string(), next_idx);
-        }
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(255);
+        self.push_u8(TAG_IDENT);
+        self.push_u8(len as u8);
+        self.buf.extend_from_slice(&bytes[..len]);
     }
 
     fn tag_ptr(&mut self, r: RecordRef) {
@@ -1253,7 +1244,8 @@ impl SabWriter {
     }
 
     fn tag_sense(&mut self, s: Sense) {
-        self.tag_bool(s == Sense::Forward);
+        // In ACIS/ASM SAB v2: false = forward (0), true = reversed (1).
+        self.tag_bool(s == Sense::Reversed);
     }
 
     fn tag_pos(&mut self, p: [f64; 3]) {
@@ -1442,8 +1434,8 @@ pub fn write_sab(doc: &AcisDocument) -> Result<(Vec<u8>, FileReport), SolidError
                 w.tag_double(c.radius_ratio);
                 w.tag_str_u8("I");
                 w.tag_str_u8("I");
-                w.tag_double(c.cos_angle);
                 w.tag_double(c.sin_angle);
+                w.tag_double(c.cos_angle);
                 w.tag_double(c.u_scale);
                 w.tag_bool(c.reverse_v);
             }

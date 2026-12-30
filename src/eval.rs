@@ -427,10 +427,12 @@ pub fn eval_surface(kind: &EntityKind, u: f64, v: f64) -> Result<SurfaceSample, 
                 scale3(n_unit, t.minor_radius * cu),
             );
             let dv = scale3(ring_dv, rad);
+            // Analytic outward normal (remains well-defined even at the spindle/vortex pinch where `rad == 0`!)
             let mut normal = add3(scale3(ring, cu), scale3(n_unit, su));
             if t.minor_radius < 0.0 {
                 normal = scale3(normal, -1.0);
             }
+            let normal = normalize3(normal).unwrap_or(n_unit);
             Ok(SurfaceSample {
                 pos,
                 du,
@@ -495,15 +497,11 @@ pub fn eval_surface(kind: &EntityKind, u: f64, v: f64) -> Result<SurfaceSample, 
 
 #[inline]
 pub fn unwrap_periodic_angle(val: f64, reference: f64, period: f64) -> f64 {
-    let half = 0.5 * period;
-    let mut out = val;
-    while out - reference > half {
-        out -= period;
+    if !val.is_finite() || !reference.is_finite() || !period.is_finite() || period <= 1e-12 {
+        return val;
     }
-    while out - reference < -half {
-        out += period;
-    }
-    out
+    let k = ((reference - val) / period).round();
+    val + k * period
 }
 
 /// Projects a 3D point `pt` onto `surface` to obtain `(u, v)` coordinates, using `hint_uv` to unwrap
@@ -587,7 +585,23 @@ pub fn project_point_to_surface_uv(
             };
             let rho = (x * x + y * y).sqrt();
             let r_sign = if t.minor_radius >= 0.0 { 1.0 } else { -1.0 };
-            let mut u = (z * r_sign).atan2((rho - t.major_radius) * r_sign);
+            let mut u = if (rho - t.major_radius).abs() <= 1e-15 && z.abs() <= 1e-15 {
+                hint_uv.map(|h| h[0]).unwrap_or(0.0)
+            } else {
+                (z * r_sign).atan2((rho - t.major_radius) * r_sign)
+            };
+            // For spindle/vortex tori (`|minor_radius| > major_radius`), a point near the axis
+            // can also lie on the inner sheet where `major_radius + minor_radius * cos(u) < 0`.
+            if t.minor_radius.abs() > t.major_radius.abs() {
+                let u_alt = (z * r_sign).atan2((-rho - t.major_radius) * r_sign);
+                if let Some(h) = hint_uv {
+                    let u_w = unwrap_periodic_angle(u, h[0], TAU);
+                    let u_alt_w = unwrap_periodic_angle(u_alt, h[0], TAU);
+                    if (u_alt_w - h[0]).abs() < (u_w - h[0]).abs() {
+                        u = u_alt;
+                    }
+                }
+            }
             if let Some(h) = hint_uv {
                 u = unwrap_periodic_angle(u, h[0], TAU);
                 v = unwrap_periodic_angle(v, h[1], TAU);
@@ -599,73 +613,112 @@ pub fn project_point_to_surface_uv(
             let [u0, u1] = dom.u_bounds.unwrap_or([0.0, 1.0]);
             let [v0, v1] = dom.v_bounds.unwrap_or([0.0, 1.0]);
 
-            let grid = 16usize;
-            let mut best_uv = hint_uv
-                .map(|h| [h[0].clamp(u0, u1), h[1].clamp(v0, v1)])
-                .unwrap_or([0.5 * (u0 + u1), 0.5 * (v0 + v1)]);
-            let mut best_d2 = eval_surface(kind, best_uv[0], best_uv[1])
-                .map(|s| len_sq3(sub3(s.pos, pt)))
-                .unwrap_or(f64::INFINITY);
+            let refine_gn = |u_init: f64, v_init: f64| -> (f64, f64, f64) {
+                let mut u = u_init.clamp(u0, u1);
+                let mut v = v_init.clamp(v0, v1);
+                let mut err2 = eval_surface(kind, u, v)
+                    .map(|s| len_sq3(sub3(s.pos, pt)))
+                    .unwrap_or(f64::INFINITY);
+                for _ in 0..16 {
+                    let Ok(s) = eval_surface(kind, u, v) else {
+                        break;
+                    };
+                    let r = sub3(s.pos, pt);
+                    err2 = len_sq3(r);
+                    if err2 <= 1e-22 {
+                        break;
+                    }
+                    let guu = dot3(s.du, s.du) + 1e-12;
+                    let guv = dot3(s.du, s.dv);
+                    let gvv = dot3(s.dv, s.dv) + 1e-12;
+                    let bu = dot3(s.du, r);
+                    let bv = dot3(s.dv, r);
+                    let det = guu * gvv - guv * guv;
+                    if det.abs() <= 1e-24 {
+                        break;
+                    }
+                    let du_step = (gvv * bu - guv * bv) / det;
+                    let dv_step = (guu * bv - guv * bu) / det;
+                    let mut alpha = 1.0;
+                    let mut improved = false;
+                    for _ in 0..6 {
+                        let nu = (u - alpha * du_step).clamp(u0, u1);
+                        let nv = (v - alpha * dv_step).clamp(v0, v1);
+                        if let Ok(ns) = eval_surface(kind, nu, nv) {
+                            let nerr2 = len_sq3(sub3(ns.pos, pt));
+                            if nerr2 <= err2 {
+                                u = nu;
+                                v = nv;
+                                err2 = nerr2;
+                                improved = true;
+                                break;
+                            }
+                        }
+                        alpha *= 0.5;
+                    }
+                    if !improved || (du_step.abs() < 1e-11 && dv_step.abs() < 1e-11) {
+                        break;
+                    }
+                }
+                (u, v, err2)
+            };
 
-            for iu in 0..=grid {
-                let fu = (iu as f64) / (grid as f64);
-                let cu = u0 + fu * (u1 - u0);
-                for iv in 0..=grid {
-                    let fv = (iv as f64) / (grid as f64);
-                    let cv = v0 + fv * (v1 - v0);
-                    if let Ok(s) = eval_surface(kind, cu, cv) {
-                        let d2 = len_sq3(sub3(s.pos, pt));
-                        if d2 < best_d2 {
-                            best_d2 = d2;
-                            best_uv = [cu, cv];
+            // Try local Gauss-Newton from `hint_uv` first to preserve UV continuity across micro-spans & folds.
+            let mut u;
+            let mut v;
+            let fast_tol2 = 1e-6;
+            if let Some(h) = hint_uv {
+                let (hu, hv, herr2) = refine_gn(h[0], h[1]);
+                if herr2 <= fast_tol2 {
+                    u = hu;
+                    v = hv;
+                } else {
+                    let grid = 16usize;
+                    let mut best_uv = [hu, hv];
+                    let mut best_d2 = herr2;
+                    for iu in 0..=grid {
+                        let fu = (iu as f64) / (grid as f64);
+                        let cu = u0 + fu * (u1 - u0);
+                        for iv in 0..=grid {
+                            let fv = (iv as f64) / (grid as f64);
+                            let cv = v0 + fv * (v1 - v0);
+                            if let Ok(s) = eval_surface(kind, cu, cv) {
+                                let d2 = len_sq3(sub3(s.pos, pt));
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_uv = [cu, cv];
+                                }
+                            }
+                        }
+                    }
+                    let (ru, rv, _) = refine_gn(best_uv[0], best_uv[1]);
+                    u = ru;
+                    v = rv;
+                }
+            } else {
+                let grid = 16usize;
+                let mut best_uv = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
+                let mut best_d2 = eval_surface(kind, best_uv[0], best_uv[1])
+                    .map(|s| len_sq3(sub3(s.pos, pt)))
+                    .unwrap_or(f64::INFINITY);
+                for iu in 0..=grid {
+                    let fu = (iu as f64) / (grid as f64);
+                    let cu = u0 + fu * (u1 - u0);
+                    for iv in 0..=grid {
+                        let fv = (iv as f64) / (grid as f64);
+                        let cv = v0 + fv * (v1 - v0);
+                        if let Ok(s) = eval_surface(kind, cu, cv) {
+                            let d2 = len_sq3(sub3(s.pos, pt));
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_uv = [cu, cv];
+                            }
                         }
                     }
                 }
-            }
-
-            // Damped 2x2 Gauss-Newton refinement
-            let mut u = best_uv[0];
-            let mut v = best_uv[1];
-            for _ in 0..14 {
-                let Ok(s) = eval_surface(kind, u, v) else {
-                    break;
-                };
-                let r = sub3(s.pos, pt);
-                if len_sq3(r) <= 1e-22 {
-                    break;
-                }
-                let guu = dot3(s.du, s.du) + 1e-12;
-                let guv = dot3(s.du, s.dv);
-                let gvv = dot3(s.dv, s.dv) + 1e-12;
-                let bu = dot3(s.du, r);
-                let bv = dot3(s.dv, r);
-                let det = guu * gvv - guv * guv;
-                if det.abs() <= 1e-24 {
-                    break;
-                }
-                let du_step = (gvv * bu - guv * bv) / det;
-                let dv_step = (guu * bv - guv * bu) / det;
-
-                // Backtracking line search to guarantee monotone residual reduction
-                let curr_err = len_sq3(r);
-                let mut alpha = 1.0;
-                let mut improved = false;
-                for _ in 0..5 {
-                    let nu = (u - alpha * du_step).clamp(u0, u1);
-                    let nv = (v - alpha * dv_step).clamp(v0, v1);
-                    if let Ok(ns) = eval_surface(kind, nu, nv) {
-                        if len_sq3(sub3(ns.pos, pt)) <= curr_err {
-                            u = nu;
-                            v = nv;
-                            improved = true;
-                            break;
-                        }
-                    }
-                    alpha *= 0.5;
-                }
-                if !improved || (du_step.abs() < 1e-11 && dv_step.abs() < 1e-11) {
-                    break;
-                }
+                let (ru, rv, _) = refine_gn(best_uv[0], best_uv[1]);
+                u = ru;
+                v = rv;
             }
 
             if let Some(h) = hint_uv {

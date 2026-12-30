@@ -3,14 +3,67 @@ use crate::math::{expand_acis_knots, AffineTransform3};
 use crate::model::*;
 use crate::report::{FileReport, ReportItem, ReportStatus};
 
+/// Per-document decoder context tracking format version, binary SAB flag, and `{ ref N }` subtype blocks.
+pub struct DecodeContext {
+    pub version: u32,
+    pub is_sab: bool,
+    pub subtype_refs: Vec<Vec<RecordToken>>,
+}
+
+impl DecodeContext {
+    pub fn new(version: u32, is_sab: bool) -> Self {
+        Self {
+            version,
+            is_sab,
+            subtype_refs: Vec::new(),
+        }
+    }
+
+    /// Scans `tokens` in pre-order and registers every non-`ref` `{ ... }` subtype block
+    /// into `subtype_refs`, matching ACIS/ASM sequential subtype reference numbering.
+    fn register_subtype_blocks(&mut self, tokens: &[RecordToken]) {
+        for i in 0..tokens.len() {
+            if !matches!(tokens[i], RecordToken::BraceOpen) {
+                continue;
+            }
+            // Skip `{ ref N }` back-references; they do not consume a definition slot.
+            let is_ref = matches!(
+                tokens.get(i + 1),
+                Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) if s == "ref"
+            );
+            if is_ref {
+                continue;
+            }
+            let mut depth = 1i32;
+            let mut end = i + 1;
+            while end < tokens.len() && depth > 0 {
+                match tokens[end] {
+                    RecordToken::BraceOpen => depth += 1,
+                    RecordToken::BraceClose => depth -= 1,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if depth == 0 {
+                self.subtype_refs.push(tokens[i..end].to_vec());
+            }
+        }
+    }
+}
+
 struct Cursor<'a> {
     tokens: &'a [RecordToken],
     pos: usize,
+    is_sab: bool,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(tokens: &'a [RecordToken]) -> Self {
-        Self { tokens, pos: 0 }
+    fn new(tokens: &'a [RecordToken], is_sab: bool) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            is_sab,
+        }
     }
 
     fn peek(&self) -> Option<&'a RecordToken> {
@@ -28,7 +81,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn is_infinite_marker(tok: &RecordToken) -> bool {
-        matches!(tok, RecordToken::Ident(s) if s == "I")
+        matches!(tok, RecordToken::Ident(s) | RecordToken::StringLit(s) if s == "I")
     }
 
     fn skip_infinite_markers(&mut self) {
@@ -37,6 +90,25 @@ impl<'a> Cursor<'a> {
                 self.pos += 1;
             } else {
                 break;
+            }
+        }
+    }
+
+    fn skip_range_flags(&mut self) {
+        self.skip_infinite_markers();
+        // In binary SAB v2, unbounded interval markers (`I I`) are encoded as two `Bool(false)` flags
+        // (or a `Bool(true)` followed by a numeric bound when finite).
+        if self.is_sab {
+            for _ in 0..2 {
+                if let Some(RecordToken::Bool(has_bound)) = self.peek() {
+                    let b = *has_bound;
+                    self.pos += 1;
+                    if b {
+                        let _ = self.try_next_f64();
+                    }
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -107,6 +179,15 @@ impl<'a> Cursor<'a> {
         Ok([self.next_f64()?, self.next_f64()?, self.next_f64()?])
     }
 
+    fn decode_bool_sense(&self, b: bool) -> Sense {
+        // Verified against ACIS/ASM SAB v2 streams: `false` (0) = forward, `true` (1) = reversed.
+        if b {
+            Sense::Reversed
+        } else {
+            Sense::Forward
+        }
+    }
+
     fn next_sense(&mut self) -> Result<Sense, SolidError> {
         match self.next() {
             Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) => match s.as_str() {
@@ -117,7 +198,10 @@ impl<'a> Cursor<'a> {
                     message: format!("expected sense (forward/reversed), got '{s}'"),
                 }),
             },
-            Some(RecordToken::Bool(b)) => Ok(if *b { Sense::Forward } else { Sense::Reversed }),
+            Some(RecordToken::Bool(b)) => Ok(self.decode_bool_sense(*b)),
+            // Legacy ACIS v106 SAT encodes sense as integer `0` (forward) / `1` (reversed).
+            Some(RecordToken::Int(0)) => Ok(Sense::Forward),
+            Some(RecordToken::Int(1)) => Ok(Sense::Reversed),
             other => Err(SolidError::Parse {
                 offset: self.pos,
                 message: format!("expected sense token, got {other:?}"),
@@ -128,11 +212,11 @@ impl<'a> Cursor<'a> {
     fn try_next_sense(&mut self) -> Option<Sense> {
         match self.peek() {
             Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) => match s.as_str() {
-                "forward" => {
+                "forward" | "forward_v" => {
                     self.pos += 1;
                     Some(Sense::Forward)
                 }
-                "reversed" | "reverse" => {
+                "reversed" | "reverse" | "reverse_v" => {
                     self.pos += 1;
                     Some(Sense::Reversed)
                 }
@@ -141,7 +225,7 @@ impl<'a> Cursor<'a> {
             Some(RecordToken::Bool(b)) => {
                 let val = *b;
                 self.pos += 1;
-                Some(if val { Sense::Forward } else { Sense::Reversed })
+                Some(self.decode_bool_sense(val))
             }
             _ => None,
         }
@@ -159,6 +243,7 @@ impl<'a> Cursor<'a> {
             } else {
                 Sidedness::Single
             }),
+            Some(RecordToken::Int(1)) => Ok(Sidedness::Double),
             _ => Ok(Sidedness::Single),
         }
     }
@@ -181,6 +266,11 @@ impl<'a> Cursor<'a> {
                 self.pos += 1;
                 val
             }
+            Some(RecordToken::Int(v)) => {
+                let val = *v != 0;
+                self.pos += 1;
+                val
+            }
             _ => false,
         }
     }
@@ -189,6 +279,10 @@ impl<'a> Cursor<'a> {
         match self.peek() {
             Some(tok) if Self::is_infinite_marker(tok) => {
                 self.skip_infinite_markers();
+                None
+            }
+            Some(RecordToken::Bool(_)) if self.is_sab => {
+                self.skip_range_flags();
                 None
             }
             Some(RecordToken::Float(_) | RecordToken::Int(_)) => {
@@ -217,24 +311,41 @@ fn count_numeric_scalars(tokens: &[RecordToken]) -> usize {
     count
 }
 
-fn maybe_consume_v12_tag(
+fn count_leading_pointers(tokens: &[RecordToken]) -> usize {
+    let mut count = 0;
+    for t in tokens {
+        if matches!(t, RecordToken::Pointer(_)) {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Consumes the optional ACIS v700+ / ASM `entity_tag` integer after `$attrib`.
+fn maybe_consume_entity_tag(
     cur: &mut Cursor<'_>,
     version: u32,
     expected_min_scalars: Option<usize>,
 ) -> Option<i64> {
-    if version < 1200 {
+    if version < 700 {
         return None;
     }
     if let Some(RecordToken::Int(tag)) = cur.peek() {
         if let Some(min_scalars) = expected_min_scalars {
-            // Only treat leading Int as v12 entity tag if there are more scalars than the geometry expects,
-            // OR if the next token after it is a compact SAB Position/Vector.
-            let after_is_compact = matches!(
+            let after_is_compact_or_ptr = matches!(
                 cur.tokens.get(cur.pos + 1),
-                Some(RecordToken::Position(_) | RecordToken::Vector(_))
+                Some(
+                    RecordToken::Position(_)
+                        | RecordToken::Vector(_)
+                        | RecordToken::Pointer(_)
+                        | RecordToken::Bool(_)
+                        | RecordToken::BraceOpen
+                )
             );
             let total_scalars = count_numeric_scalars(cur.remaining());
-            if after_is_compact || total_scalars > min_scalars {
+            if after_is_compact_or_ptr || total_scalars > min_scalars {
                 let val = *tag;
                 cur.pos += 1;
                 return Some(val);
@@ -247,6 +358,24 @@ fn maybe_consume_v12_tag(
         }
     }
     None
+}
+
+/// In ACIS v700+ / ASM (including SAB v2), most topology and geometry records carry an extra
+/// `owner`/`sub_ref` pointer (usually `$-1`) immediately after `entity_tag`.
+fn maybe_consume_v700_owner_ptr(
+    cur: &mut Cursor<'_>,
+    version: u32,
+    min_expected_leading_ptrs: usize,
+) {
+    if version < 700 {
+        return;
+    }
+    if matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
+        let lead = count_leading_pointers(cur.remaining());
+        if lead > min_expected_leading_ptrs {
+            let _ = cur.next();
+        }
+    }
 }
 
 fn parse_closure_token(cur: &mut Cursor<'_>) -> Option<ParamClosure> {
@@ -263,6 +392,18 @@ fn parse_closure_token(cur: &mut Cursor<'_>) -> Option<ParamClosure> {
             }
             res
         }
+        Some(RecordToken::Int(v)) => {
+            let res = match *v {
+                0 => Some(ParamClosure::Open),
+                1 => Some(ParamClosure::Closed),
+                2 => Some(ParamClosure::Periodic),
+                _ => None,
+            };
+            if res.is_some() {
+                cur.pos += 1;
+            }
+            res
+        }
         _ => None,
     }
 }
@@ -271,8 +412,8 @@ fn parse_rational_token(cur: &mut Cursor<'_>) -> Option<bool> {
     match cur.peek() {
         Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) => {
             let res = match s.as_str() {
-                "rational" => Some(true),
-                "nonrational" | "non_rational" => Some(false),
+                "rational" | "nurbs" => Some(true),
+                "nonrational" | "non_rational" | "nubs" => Some(false),
                 _ => None,
             };
             if res.is_some() {
@@ -297,6 +438,19 @@ fn parse_singularity_token(cur: &mut Cursor<'_>) -> Option<PoleSingularity> {
                 "low" | "u_low" | "v_low" => Some(PoleSingularity::Low),
                 "high" | "u_high" | "v_high" => Some(PoleSingularity::High),
                 "both" => Some(PoleSingularity::Both),
+                _ => None,
+            };
+            if res.is_some() {
+                cur.pos += 1;
+            }
+            res
+        }
+        Some(RecordToken::Int(v)) => {
+            let res = match *v {
+                0 => Some(PoleSingularity::None),
+                1 => Some(PoleSingularity::Low),
+                2 => Some(PoleSingularity::High),
+                3 => Some(PoleSingularity::Both),
                 _ => None,
             };
             if res.is_some() {
@@ -338,6 +492,7 @@ fn parse_flag_bool(tok: Option<&RecordToken>, true_word: &str) -> bool {
 fn decode_spline_surface_inner(
     cur: &mut Cursor<'_>,
     sense: Sense,
+    subtype_refs: &[Vec<RecordToken>],
 ) -> Result<SplineSurfaceData, SolidError> {
     if !matches!(cur.next(), Some(RecordToken::BraceOpen)) {
         return Err(SolidError::Parse {
@@ -355,18 +510,92 @@ fn decode_spline_surface_inner(
         }
     };
 
-    // Optional `full` / `nub`form specifier in v600/v700+
-    if let Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) = cur.peek() {
-        if matches!(s.as_str(), "full" | "nub" | "nurbs") {
-            cur.pos += 1;
+    // Handle `{ ref <N> }` back-reference to an earlier inline spline block in the same document!
+    if subtype == "ref" {
+        let ref_idx = cur.next_usize()?;
+        // Consume matching `}`
+        while let Some(tok) = cur.next() {
+            if matches!(tok, RecordToken::BraceClose) {
+                break;
+            }
+        }
+        let target = subtype_refs.get(ref_idx).ok_or_else(|| SolidError::Parse {
+            offset: cur.pos,
+            message: format!("unresolved spline-surface ref {ref_idx}"),
+        })?;
+        let mut ref_cur = Cursor::new(target, cur.is_sab);
+        return decode_spline_surface_inner(&mut ref_cur, sense, &[]);
+    }
+
+    // Optional ASM version int (e.g. `20900`) and form enum (`0`) before `nubs` / `nurbs` / `full`
+    let mut rational_from_form: Option<bool> = None;
+    while let Some(tok) = cur.peek() {
+        match tok {
+            RecordToken::Int(v) if *v >= 1000 => {
+                cur.pos += 1;
+            }
+            RecordToken::Int(0..=10)
+                if matches!(
+                    cur.tokens.get(cur.pos + 1),
+                    Some(RecordToken::Ident(_) | RecordToken::StringLit(_))
+                ) =>
+            {
+                cur.pos += 1;
+            }
+            RecordToken::Ident(s) | RecordToken::StringLit(s)
+                if matches!(s.as_str(), "full" | "nub" | "nubs" | "nurbs") =>
+            {
+                if s == "nurbs" {
+                    rational_from_form = Some(true);
+                } else if s == "nubs" || s == "nub" {
+                    rational_from_form = Some(false);
+                }
+                cur.pos += 1;
+                break;
+            }
+            _ => break,
         }
     }
 
     let degree_u = cur.next_usize()?;
     let degree_v = cur.next_usize()?;
 
-    let rational_u = parse_rational_token(cur).unwrap_or(false);
-    let rational_v = parse_rational_token(cur).unwrap_or(rational_u);
+    let (rational_u, rational_v) = if let Some(rf) = rational_from_form {
+        // In ASM `exact_spl_sur`, when `nurbs` is set, an optional rationality-axis ident
+        // (`both`, `u`, `v`, `none`) follows `degree_v` before the closure enums.
+        let mut ru = rf;
+        let mut rv = rf;
+        if let Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) = cur.peek() {
+            match s.as_str() {
+                "both" => {
+                    ru = true;
+                    rv = true;
+                    cur.pos += 1;
+                }
+                "u" | "u_only" | "rational_u" => {
+                    ru = true;
+                    rv = false;
+                    cur.pos += 1;
+                }
+                "v" | "v_only" | "rational_v" => {
+                    ru = false;
+                    rv = true;
+                    cur.pos += 1;
+                }
+                "none" | "nonrational" => {
+                    ru = false;
+                    rv = false;
+                    cur.pos += 1;
+                }
+                _ => {}
+            }
+        }
+        (ru, rv)
+    } else {
+        let ru = parse_rational_token(cur).unwrap_or(false);
+        let rv = parse_rational_token(cur).unwrap_or(ru);
+        (ru, rv)
+    };
 
     let closure_u = parse_closure_token(cur).unwrap_or(ParamClosure::Open);
     let closure_v = parse_closure_token(cur).unwrap_or(ParamClosure::Open);
@@ -374,21 +603,41 @@ fn decode_spline_surface_inner(
     let singularity_u = parse_singularity_token(cur).unwrap_or(PoleSingularity::None);
     let singularity_v = parse_singularity_token(cur).unwrap_or(PoleSingularity::None);
 
+    // Support both ACIS/ASM knot-count layouts:
+    //  - ASM `exact_spl_sur`: `num_knots_u num_knots_v (k, m)*num_u (k, m)*num_v`
+    //  - Legacy SAT:          `num_knots_u (k, m)*num_u num_knots_v (k, m)*num_v`
     let num_knots_u = cur.next_usize()?;
-    let mut knot_mults_u = Vec::with_capacity(num_knots_u);
-    for _ in 0..num_knots_u {
-        let kv = cur.next_f64()?;
-        let km = cur.next_usize()?;
-        knot_mults_u.push((kv, km));
-    }
-
-    let num_knots_v = cur.next_usize()?;
-    let mut knot_mults_v = Vec::with_capacity(num_knots_v);
-    for _ in 0..num_knots_v {
-        let kv = cur.next_f64()?;
-        let km = cur.next_usize()?;
-        knot_mults_v.push((kv, km));
-    }
+    let (knot_mults_u, knot_mults_v) = if matches!(cur.peek(), Some(RecordToken::Int(_))) {
+        let num_knots_v = cur.next_usize()?;
+        let mut ku = Vec::with_capacity(num_knots_u);
+        for _ in 0..num_knots_u {
+            let kv = cur.next_f64()?;
+            let km = cur.next_usize()?;
+            ku.push((kv, km));
+        }
+        let mut kv_vec = Vec::with_capacity(num_knots_v);
+        for _ in 0..num_knots_v {
+            let kv = cur.next_f64()?;
+            let km = cur.next_usize()?;
+            kv_vec.push((kv, km));
+        }
+        (ku, kv_vec)
+    } else {
+        let mut ku = Vec::with_capacity(num_knots_u);
+        for _ in 0..num_knots_u {
+            let kv = cur.next_f64()?;
+            let km = cur.next_usize()?;
+            ku.push((kv, km));
+        }
+        let num_knots_v = cur.next_usize()?;
+        let mut kv_vec = Vec::with_capacity(num_knots_v);
+        for _ in 0..num_knots_v {
+            let kv = cur.next_f64()?;
+            let km = cur.next_usize()?;
+            kv_vec.push((kv, km));
+        }
+        (ku, kv_vec)
+    };
 
     // Count remaining numeric scalars before matching `}` so we verify `(nu, nv)` accurately.
     let mut rem_scalars = 0usize;
@@ -427,6 +676,7 @@ fn decode_spline_surface_inner(
     let mut poles = vec![vec![[0.0; 3]; nv]; nu];
     let mut weights = has_weights.then(|| vec![vec![1.0; nv]; nu]);
 
+    // ACIS/ASM stores tensor-product spline control nets with `v` outer and `u` inner.
     for iv in 0..nv {
         for iu in 0..nu {
             poles[iu][iv] = cur.next_vec3()?;
@@ -476,6 +726,7 @@ fn decode_spline_surface_inner(
 fn decode_intcurve_inner(
     cur: &mut Cursor<'_>,
     sense: Sense,
+    subtype_refs: &[Vec<RecordToken>],
 ) -> Result<IntcurveCurveData, SolidError> {
     if !matches!(cur.next(), Some(RecordToken::BraceOpen)) {
         return Err(SolidError::Parse {
@@ -493,18 +744,65 @@ fn decode_intcurve_inner(
         }
     };
 
-    if let Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) = cur.peek() {
-        if matches!(s.as_str(), "full" | "nub" | "nurbs") {
-            cur.pos += 1;
+    if subtype == "ref" {
+        let ref_idx = cur.next_usize()?;
+        while let Some(tok) = cur.next() {
+            if matches!(tok, RecordToken::BraceClose) {
+                break;
+            }
+        }
+        let target = subtype_refs.get(ref_idx).ok_or_else(|| SolidError::Parse {
+            offset: cur.pos,
+            message: format!("unresolved intcurve-curve ref {ref_idx}"),
+        })?;
+        let mut ref_cur = Cursor::new(target, cur.is_sab);
+        return decode_intcurve_inner(&mut ref_cur, sense, &[]);
+    }
+
+    // Optional version int (e.g. `21700`) and form enum (`0`) before `nubs`/`nurbs`/`full`
+    let mut rational_from_form: Option<bool> = None;
+    while let Some(tok) = cur.peek() {
+        match tok {
+            RecordToken::Int(v) if *v >= 1000 => {
+                cur.pos += 1;
+            }
+            RecordToken::Int(0..=10)
+                if matches!(
+                    cur.tokens.get(cur.pos + 1),
+                    Some(RecordToken::Ident(_) | RecordToken::StringLit(_))
+                ) =>
+            {
+                cur.pos += 1;
+            }
+            RecordToken::Ident(s) | RecordToken::StringLit(s)
+                if matches!(s.as_str(), "full" | "nub" | "nubs" | "nurbs") =>
+            {
+                if s == "nurbs" {
+                    rational_from_form = Some(true);
+                } else if s == "nubs" || s == "nub" {
+                    rational_from_form = Some(false);
+                }
+                cur.pos += 1;
+                break;
+            }
+            _ => break,
         }
     }
 
     let degree = cur.next_usize()?;
-    let rational = parse_rational_token(cur).unwrap_or(false);
+    let rational = match rational_from_form {
+        Some(rf) => rf,
+        None => parse_rational_token(cur).unwrap_or(false),
+    };
     let closure = parse_closure_token(cur).unwrap_or(ParamClosure::Open);
 
-    // Optional singularity token in some ACIS versions
-    let _ = parse_singularity_token(cur);
+    // Optional singularity token in some legacy ACIS versions (only when Ident, not Int knot count)
+    if matches!(
+        cur.peek(),
+        Some(RecordToken::Ident(_) | RecordToken::StringLit(_))
+    ) {
+        let _ = parse_singularity_token(cur);
+    }
 
     let num_knots = cur.next_usize()?;
     let mut knot_mults = Vec::with_capacity(num_knots);
@@ -528,6 +826,7 @@ fn decode_intcurve_inner(
     let mut surface1 = None;
     let mut surface2 = None;
     let mut fit_tol = 0.0;
+    let mut saw_fit_tol = false;
 
     // Consume optional surface refs, embedded pcurves `{ ... }`, and fit tolerance until matching `}`
     let mut depth = 1i32;
@@ -543,8 +842,9 @@ fn decode_intcurve_inner(
                     surface2 = r;
                 }
             }
-            Some(RecordToken::Float(f)) if depth == 1 => {
+            Some(RecordToken::Float(f)) if depth == 1 && !saw_fit_tol => {
                 fit_tol = *f;
+                saw_fit_tol = true;
             }
             None => break,
             _ => {}
@@ -570,9 +870,13 @@ fn decode_intcurve_inner(
 }
 
 fn decode_pcurve_inner(cur: &mut Cursor<'_>) -> Result<PcurveData, SolidError> {
+    // Optional pcurve index (`i32(0)` in ASM SAB) may precede `sense`.
+    while matches!(cur.peek(), Some(RecordToken::Int(_))) {
+        cur.pos += 1;
+    }
     let sense = cur.try_next_sense().unwrap_or(Sense::Forward);
 
-    // Optional pcurve index or wrapper ident (`exppc`, `intpc`, `0`, `1`) before `{` or `$surface`
+    // Optional pcurve wrapper ident (`exppc`, `intpc`, `0`, `1`) before `{` or `$surface`
     while let Some(tok) = cur.peek() {
         match tok {
             RecordToken::BraceOpen | RecordToken::Pointer(_) => break,
@@ -589,15 +893,46 @@ fn decode_pcurve_inner(cur: &mut Cursor<'_>) -> Result<PcurveData, SolidError> {
             Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) => s.clone(),
             _ => "exppc".to_string(),
         };
-        if let Some(RecordToken::Ident(s) | RecordToken::StringLit(s)) = cur.peek() {
-            if matches!(s.as_str(), "full" | "nub" | "nurbs") {
-                cur.pos += 1;
+        let mut rational_from_form: Option<bool> = None;
+        while let Some(tok) = cur.peek() {
+            match tok {
+                RecordToken::Int(v) if *v >= 1000 => {
+                    cur.pos += 1;
+                }
+                RecordToken::Int(0..=10)
+                    if matches!(
+                        cur.tokens.get(cur.pos + 1),
+                        Some(RecordToken::Ident(_) | RecordToken::StringLit(_))
+                    ) =>
+                {
+                    cur.pos += 1;
+                }
+                RecordToken::Ident(s) | RecordToken::StringLit(s)
+                    if matches!(s.as_str(), "full" | "nub" | "nubs" | "nurbs") =>
+                {
+                    if s == "nurbs" {
+                        rational_from_form = Some(true);
+                    } else if s == "nubs" || s == "nub" {
+                        rational_from_form = Some(false);
+                    }
+                    cur.pos += 1;
+                    break;
+                }
+                _ => break,
             }
         }
         let degree = cur.next_usize()?;
-        let rational = parse_rational_token(cur).unwrap_or(false);
+        let rational = match rational_from_form {
+            Some(rf) => rf,
+            None => parse_rational_token(cur).unwrap_or(false),
+        };
         let closure = parse_closure_token(cur).unwrap_or(ParamClosure::Open);
-        let _ = parse_singularity_token(cur);
+        if matches!(
+            cur.peek(),
+            Some(RecordToken::Ident(_) | RecordToken::StringLit(_))
+        ) {
+            let _ = parse_singularity_token(cur);
+        }
 
         let num_knots = cur.next_usize()?;
         let mut knot_mults = Vec::with_capacity(num_knots);
@@ -681,9 +1016,7 @@ fn decode_pcurve_inner(cur: &mut Cursor<'_>) -> Result<PcurveData, SolidError> {
     }
 }
 
-/// Decodes a single raw record `(id, type_name, tokens)` into an `EntityRecord` and records status in `FileReport`.
-/// Unrecognized entity types (attributes, vendor extensions) or unrecognised procedural subtypes are retained
-/// intact in `EntityKind::Unknown(UnknownRecord)` and reported as `kept_opaque`, never silently dropped.
+/// Decodes a single raw record using default SAT context (no `{ ref N }` cross-record table).
 pub fn decode_entity_record(
     id: usize,
     type_name: &str,
@@ -691,7 +1024,22 @@ pub fn decode_entity_record(
     version: u32,
     report: &mut FileReport,
 ) -> Result<EntityRecord, SolidError> {
-    let mut cur = Cursor::new(tokens);
+    let mut ctx = DecodeContext::new(version, false);
+    decode_entity_record_with_ctx(id, type_name, tokens, &mut ctx, report)
+}
+
+/// Decodes a single raw record `(id, type_name, tokens)` into an `EntityRecord` using `ctx`
+/// (supporting SAB boolean sense convention and cross-record `{ ref N }` subtype blocks).
+pub fn decode_entity_record_with_ctx(
+    id: usize,
+    type_name: &str,
+    tokens: &[RecordToken],
+    ctx: &mut DecodeContext,
+    report: &mut FileReport,
+) -> Result<EntityRecord, SolidError> {
+    let version = ctx.version;
+    let is_sab = ctx.is_sab;
+    let mut cur = Cursor::new(tokens, is_sab);
     let attrib = if matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
         cur.next_ptr()?
     } else {
@@ -699,10 +1047,13 @@ pub fn decode_entity_record(
     };
     let post_attrib_pos = cur.pos;
 
-    let try_typed = |cur: &mut Cursor<'_>| -> Result<(Option<i64>, EntityKind), SolidError> {
+    let try_typed = |cur: &mut Cursor<'_>,
+                     subtype_refs: &[Vec<RecordToken>]|
+     -> Result<(Option<i64>, EntityKind), SolidError> {
         match type_name {
             "body" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 3);
                 let lump = cur.next_ptr()?;
                 let wire = if matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
                     cur.next_ptr()?
@@ -724,7 +1075,8 @@ pub fn decode_entity_record(
                 ))
             }
             "lump" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 3);
                 let next_lump = cur.next_ptr()?;
                 let shell = cur.next_ptr()?;
                 let body = if matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
@@ -742,7 +1094,8 @@ pub fn decode_entity_record(
                 ))
             }
             "shell" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 5);
                 let next_shell = cur.next_ptr()?;
                 let subshell = cur.next_ptr()?;
                 let face = cur.next_ptr()?;
@@ -765,7 +1118,8 @@ pub fn decode_entity_record(
                 ))
             }
             "subshell" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 4);
                 let parent = cur.next_ptr()?;
                 let next_subshell = cur.next_ptr()?;
                 let child_subshell = cur.next_ptr()?;
@@ -785,7 +1139,8 @@ pub fn decode_entity_record(
                 ))
             }
             "face" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 5);
                 let next_face = cur.next_ptr()?;
                 let loop_ref = cur.next_ptr()?;
                 let shell = cur.next_ptr()?;
@@ -813,7 +1168,8 @@ pub fn decode_entity_record(
                 ))
             }
             "wire" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 3);
                 let next_wire = cur.next_ptr()?;
                 let coedge = cur.next_ptr()?;
                 let owner = if matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
@@ -831,7 +1187,8 @@ pub fn decode_entity_record(
                 ))
             }
             "loop" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 3);
                 let next_loop = cur.next_ptr()?;
                 let coedge = cur.next_ptr()?;
                 let face = if matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
@@ -848,8 +1205,9 @@ pub fn decode_entity_record(
                     }),
                 ))
             }
-            "coedge" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+            "coedge" | "tcoedge-coedge" => {
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 4);
                 let next_coedge = cur.next_ptr()?;
                 let prev_coedge = cur.next_ptr()?;
                 let partner_coedge = cur.next_ptr()?;
@@ -860,6 +1218,10 @@ pub fn decode_entity_record(
                 } else {
                     None
                 };
+                // Skip optional integer flags (e.g. `i32(0)`) before `$pcurve` in SAB v2
+                while matches!(cur.peek(), Some(RecordToken::Int(_))) {
+                    cur.pos += 1;
+                }
                 let pcurve = if matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
                     cur.next_ptr()?
                 } else {
@@ -878,8 +1240,9 @@ pub fn decode_entity_record(
                     }),
                 ))
             }
-            "edge" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+            "edge" | "tedge-edge" => {
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 1);
                 let start_vertex = cur.next_ptr()?;
                 let start_param = cur.try_next_f64();
                 let end_vertex = cur.next_ptr()?;
@@ -900,9 +1263,21 @@ pub fn decode_entity_record(
                     }),
                 ))
             }
-            "vertex" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+            "vertex" | "tvertex-vertex" => {
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                if version >= 700 && matches!(cur.peek(), Some(RecordToken::Pointer(_))) {
+                    let lead = count_leading_pointers(cur.remaining());
+                    let has_count_after =
+                        matches!(cur.tokens.get(cur.pos + lead), Some(RecordToken::Int(_)));
+                    if lead > 2 || (lead == 2 && has_count_after) {
+                        let _ = cur.next();
+                    }
+                }
                 let coedge_or_edge = cur.next_ptr()?;
+                // Real ACIS/ASM v21200+ vertices carry an integer count/flag (e.g. `2`) before `$point`
+                while matches!(cur.peek(), Some(RecordToken::Int(_))) {
+                    cur.pos += 1;
+                }
                 let point = cur.next_ptr()?;
                 Ok((
                     tag,
@@ -913,10 +1288,7 @@ pub fn decode_entity_record(
                 ))
             }
             "transform" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(13));
-                // ACIS transform stores 3 row vectors of R (for row-vector convention `p' = scale * (p * R_acis) + T`
-                // OR 3 rows `[r00 r01 r02 r10 r11 r12 r20 r21 r22]`, `[tx ty tz]`, `scale`, `rotate`, `reflect`, `shear`).
-                // We store `matrix[row][col]` such that `apply_point(p) = scale * (M * p) + T`, consistent between reader and writer.
+                let tag = maybe_consume_entity_tag(cur, version, Some(13));
                 let r0 = cur.next_vec3()?;
                 let r1 = cur.next_vec3()?;
                 let r2 = cur.next_vec3()?;
@@ -940,12 +1312,14 @@ pub fn decode_entity_record(
                 ))
             }
             "point" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(3));
+                let tag = maybe_consume_entity_tag(cur, version, Some(3));
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let coords = cur.next_vec3()?;
                 Ok((tag, EntityKind::Point(PointData { coords })))
             }
             "straight-curve" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(8));
+                let tag = maybe_consume_entity_tag(cur, version, Some(6));
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let root = cur.next_vec3()?;
                 let dir = cur.next_vec3()?;
                 let param_range = cur.try_next_param_range();
@@ -959,7 +1333,8 @@ pub fn decode_entity_record(
                 ))
             }
             "ellipse-curve" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(12));
+                let tag = maybe_consume_entity_tag(cur, version, Some(10));
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let center = cur.next_vec3()?;
                 let normal = cur.next_vec3()?;
                 let major_axis = cur.next_vec3()?;
@@ -977,7 +1352,8 @@ pub fn decode_entity_record(
                 ))
             }
             "plane-surface" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(13));
+                let tag = maybe_consume_entity_tag(cur, version, Some(9));
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let root = cur.next_vec3()?;
                 let normal = cur.next_vec3()?;
                 let u_dir = cur.next_vec3()?;
@@ -993,15 +1369,16 @@ pub fn decode_entity_record(
                 ))
             }
             "cone-surface" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(13));
+                let tag = maybe_consume_entity_tag(cur, version, Some(13));
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let root = cur.next_vec3()?;
                 let axis = cur.next_vec3()?;
                 let major_axis = cur.next_vec3()?;
                 let radius_ratio = cur.next_f64()?;
-                cur.skip_infinite_markers();
-                // Some versions store u-interval `[u0, u1]` or `I I` before `cos_angle sin_angle`
-                let cos_angle = cur.next_f64()?;
+                cur.skip_range_flags();
+                // ACIS/ASM stores `sin_angle`, then `cos_angle`, then `u_scale`!
                 let sin_angle = cur.next_f64()?;
+                let cos_angle = cur.next_f64()?;
                 let u_scale = cur.try_next_f64().unwrap_or(1.0);
                 let reverse_v = cur.try_next_reverse_v();
                 Ok((
@@ -1019,10 +1396,11 @@ pub fn decode_entity_record(
                 ))
             }
             "sphere-surface" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(10));
+                let tag = maybe_consume_entity_tag(cur, version, Some(10));
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let center = cur.next_vec3()?;
                 let radius = cur.next_f64()?;
-                cur.skip_infinite_markers();
+                cur.skip_range_flags();
                 let uv_oridir = cur.next_vec3()?;
                 let pole_dir = cur.next_vec3()?;
                 let reverse_v = cur.try_next_reverse_v();
@@ -1038,12 +1416,13 @@ pub fn decode_entity_record(
                 ))
             }
             "torus-surface" => {
-                let tag = maybe_consume_v12_tag(cur, version, Some(11));
+                let tag = maybe_consume_entity_tag(cur, version, Some(11));
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let center = cur.next_vec3()?;
                 let normal = cur.next_vec3()?;
                 let major_radius = cur.next_f64()?;
                 let minor_radius = cur.next_f64()?;
-                cur.skip_infinite_markers();
+                cur.skip_range_flags();
                 let uv_oridir = cur.next_vec3()?;
                 let reverse_v = cur.try_next_reverse_v();
                 Ok((
@@ -1059,19 +1438,22 @@ pub fn decode_entity_record(
                 ))
             }
             "spline-surface" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let sense = cur.try_next_sense().unwrap_or(Sense::Forward);
-                let data = decode_spline_surface_inner(cur, sense)?;
+                let data = decode_spline_surface_inner(cur, sense, subtype_refs)?;
                 Ok((tag, EntityKind::SplineSurface(data)))
             }
             "intcurve-curve" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let sense = cur.try_next_sense().unwrap_or(Sense::Forward);
-                let data = decode_intcurve_inner(cur, sense)?;
+                let data = decode_intcurve_inner(cur, sense, subtype_refs)?;
                 Ok((tag, EntityKind::IntcurveCurve(data)))
             }
             "pcurve" => {
-                let tag = maybe_consume_v12_tag(cur, version, None);
+                let tag = maybe_consume_entity_tag(cur, version, None);
+                maybe_consume_v700_owner_ptr(cur, version, 0);
                 let data = decode_pcurve_inner(cur)?;
                 Ok((tag, EntityKind::Pcurve(data)))
             }
@@ -1092,8 +1474,11 @@ pub fn decode_entity_record(
             | "wire"
             | "loop"
             | "coedge"
+            | "tcoedge-coedge"
             | "edge"
+            | "tedge-edge"
             | "vertex"
+            | "tvertex-vertex"
             | "transform"
             | "point"
             | "straight-curve"
@@ -1107,7 +1492,12 @@ pub fn decode_entity_record(
             | "pcurve"
     );
 
-    match try_typed(&mut cur) {
+    let result = try_typed(&mut cur, &ctx.subtype_refs);
+    // Register `{ ... }` blocks from THIS record into `ctx.subtype_refs` AFTER decoding it
+    // (so a record cannot accidentally self-reference before its own blocks are registered).
+    ctx.register_subtype_blocks(tokens);
+
+    match result {
         Ok((entity_tag, kind)) => {
             report.counts.understood += 1;
             Ok(EntityRecord {

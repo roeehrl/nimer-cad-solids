@@ -181,7 +181,7 @@ fn test_pointed_cone_apex_singularity_watertight() {
 -3 face $-1 $4 $5 $2 $-1 $6 forward single #
 -4 face $-1 $-1 $8 $2 $-1 $9 forward single #
 -5 loop $-1 $-1 $7 $3 #
--6 cone-surface $-1 0.0 0.0 0.0 0.0 0.0 1.0 {r} 0.0 0.0 1.0 I I {cos_a} {sin_a} 1.0 forward_v I I I I #
+-6 cone-surface $-1 0.0 0.0 0.0 0.0 0.0 1.0 {r} 0.0 0.0 1.0 I I {sin_a} {cos_a} 1.0 forward_v I I I I #
 -7 coedge $-1 $7 $7 $10 $11 forward $5 $-1 #
 -8 loop $-1 $-1 $10 $4 #
 -9 plane-surface $-1 0.0 0.0 0.0 0.0 0.0 -1.0 0.0 1.0 0.0 forward_v I I I I #
@@ -722,4 +722,940 @@ fn test_intcurve_bspline_edge_and_pcurve_trimming() {
         "arch planar face area={}",
         m.report.surface_area
     );
+}
+
+#[test]
+fn test_asm_binaryfile4_binaryfile8_and_v2_opcodes() {
+    use nimer_cad_solids::sab::{
+        TAG_DOUBLE, TAG_ENUM_LONG, TAG_FALSE, TAG_IDENT, TAG_INT64, TAG_LONG, TAG_POINTER,
+        TAG_POSITION, TAG_RECORD_END, TAG_SUBTYPE_IDENT, TAG_TRUE, TAG_UTF8_U8, TAG_VECTOR_3D,
+    };
+
+    let doc = build_box([0.0, 0.0, 0.0], [2.0, 3.0, 4.0]).unwrap();
+    let (sab, _) = write_sab(&doc).unwrap();
+
+    // Test both `ASM BinaryFile4` and `ASM BinaryFile8` 15-byte headers
+    for (magic, ver) in [
+        (b"ASM BinaryFile4", 22300u32),
+        (b"ASM BinaryFile8", 23200u32),
+    ] {
+        let mut asm_bytes = Vec::with_capacity(sab.len());
+        asm_bytes.extend_from_slice(magic);
+        asm_bytes.extend_from_slice(&ver.to_le_bytes());
+        asm_bytes.extend_from_slice(&sab[19..]);
+        let (asm_doc, rep) = read_solid_bytes(&asm_bytes).expect("read ASM4/8 binary");
+        assert_eq!(rep.format, "asm");
+        assert_eq!(rep.format_version, ver.to_string());
+        let m = &tessellate_document(&asm_doc, &TessellationOptions::default()).unwrap()[0];
+        assert!(m.report.is_closed);
+        assert!((m.report.volume.unwrap() - 24.0).abs() < 1e-9);
+    }
+
+    // Synthesize a minimal `ASM BinaryFile4` stream exercising chained `0x0E`/`0x0D` subtype names,
+    // `0x15` enum_long, `0x17` int64, `0x13` position, `0x14` vector, and v700+ entity_tag + owner_ptr.
+    let push_s8 = |buf: &mut Vec<u8>, tag: u8, s: &str| {
+        buf.push(tag);
+        buf.push(s.len() as u8);
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_ptr = |buf: &mut Vec<u8>, p: i32| {
+        buf.push(TAG_POINTER);
+        buf.extend_from_slice(&p.to_le_bytes());
+    };
+    let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+        buf.push(TAG_LONG);
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_f64 = |buf: &mut Vec<u8>, v: f64| {
+        buf.push(TAG_DOUBLE);
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"ASM BinaryFile4");
+    raw.extend_from_slice(&22300u32.to_le_bytes());
+    raw.extend_from_slice(&6u32.to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    push_s8(&mut raw, TAG_UTF8_U8, "synth-prod");
+    push_s8(&mut raw, TAG_UTF8_U8, "ASM 223.0");
+    push_s8(&mut raw, TAG_UTF8_U8, "Wed Dec 30 00:00:00 2026");
+    push_f64(&mut raw, 1.0);
+    push_f64(&mut raw, 1e-6);
+    push_f64(&mut raw, 1e-10);
+
+    // $0: body -> lump=$2, wire=$-1, transform=$-1, attrib=$1
+    push_s8(&mut raw, TAG_IDENT, "body");
+    push_ptr(&mut raw, 1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 2);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    raw.push(TAG_RECORD_END);
+
+    // $1: chained attribute `int64_attrib-name_attrib-gen-attrib` with `0x15` enum and `0x17` i64
+    push_s8(&mut raw, TAG_SUBTYPE_IDENT, "int64_attrib");
+    push_s8(&mut raw, TAG_SUBTYPE_IDENT, "name_attrib");
+    push_s8(&mut raw, TAG_SUBTYPE_IDENT, "gen");
+    push_s8(&mut raw, TAG_IDENT, "attrib");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    raw.push(TAG_ENUM_LONG);
+    raw.extend_from_slice(&2i32.to_le_bytes());
+    raw.push(TAG_INT64);
+    raw.extend_from_slice(&9876543210i64.to_le_bytes());
+    raw.push(TAG_RECORD_END);
+
+    // $2: lump -> shell=$-1, body=$0
+    push_s8(&mut raw, TAG_IDENT, "lump");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 0);
+    raw.push(TAG_RECORD_END);
+
+    // $3: chained `plane-surface` using `0x13` position and `0x14` vectors
+    push_s8(&mut raw, TAG_SUBTYPE_IDENT, "plane");
+    push_s8(&mut raw, TAG_IDENT, "surface");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    raw.push(TAG_POSITION);
+    for c in [1.0f64, 2.0, 3.0] {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.push(TAG_VECTOR_3D);
+    for c in [0.0f64, 0.0, 1.0] {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.push(TAG_VECTOR_3D);
+    for c in [1.0f64, 0.0, 0.0] {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.push(TAG_FALSE);
+    raw.push(TAG_RECORD_END);
+
+    // $4: `tvertex-vertex` with count `i32(2)` and trailing tolerance
+    push_s8(&mut raw, TAG_SUBTYPE_IDENT, "tvertex");
+    push_s8(&mut raw, TAG_IDENT, "vertex");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, 2);
+    push_ptr(&mut raw, 5);
+    push_f64(&mut raw, 0.001);
+    raw.push(TAG_RECORD_END);
+
+    // $5: `point`
+    push_s8(&mut raw, TAG_IDENT, "point");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    raw.push(TAG_POSITION);
+    for c in [4.0f64, 5.0, 6.0] {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.push(TAG_RECORD_END);
+
+    // $6: `face` verifying SAB boolean sense (`TAG_TRUE` = Reversed, `TAG_FALSE` = Single)
+    push_s8(&mut raw, TAG_IDENT, "face");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 3);
+    raw.push(TAG_TRUE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_RECORD_END);
+
+    push_s8(&mut raw, TAG_IDENT, "End-of-ASM-data");
+
+    let (parsed, rep) = read_solid_bytes(&raw).expect("parse synthetic ASM4 stream");
+    assert_eq!(rep.format, "asm");
+    assert_eq!(rep.counts.kept_opaque, 1);
+    assert_eq!(
+        parsed.records[1].kind.type_name(),
+        "int64_attrib-name_attrib-gen-attrib"
+    );
+    assert!(matches!(
+        parsed.records[3].kind,
+        EntityKind::PlaneSurface(_)
+    ));
+    assert!(matches!(parsed.records[4].kind, EntityKind::Vertex(_)));
+    match &parsed.records[6].kind {
+        EntityKind::Face(f) => {
+            assert_eq!(f.sense, Sense::Reversed);
+            assert_eq!(f.sidedness, Sidedness::Single);
+        }
+        other => panic!("expected Face, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_sat_v106_headerless_and_v700_bare_counted_header() {
+    // 1. Legacy v106 SAT without lines 2-3 and with integer 0/1 sense
+    let v106_sat = "\
+106 16 1 0
+body $-1 $1 $-1 $-1 #
+lump $-1 $-1 $2 $0 #
+shell $-1 $-1 $-1 $3 $1 #
+face $-1 $-1 $4 $2 $-1 $5 0 1 #
+loop $-1 $-1 $6 $3 #
+plane-surface $-1 0 0 0 0 0 1 1 0 0 0 I I I I #
+coedge $-1 $7 $8 $-1 $9 0 $4 $-1 #
+coedge $-1 $8 $6 $-1 $10 0 $4 $-1 #
+coedge $-1 $6 $7 $-1 $11 0 $4 $-1 #
+edge $-1 $12 $13 $6 $14 0 #
+edge $-1 $13 $15 $7 $14 0 #
+edge $-1 $15 $12 $8 $14 0 #
+vertex $-1 $9 $16 #
+vertex $-1 $10 $17 #
+straight-curve $-1 0 0 0 1 0 0 I I #
+vertex $-1 $11 $18 #
+point $-1 0 0 0 #
+point $-1 4 0 0 #
+point $-1 0 3 0 #
+End-of-ACIS-data
+";
+    let (doc106, rep106) = read_sat_str(v106_sat).expect("read v106 SAT");
+    assert_eq!(rep106.format_version, "106");
+    let m106 = &tessellate_document(&doc106, &TessellationOptions::default()).unwrap()[0];
+    assert_eq!(m106.report.faces_drawn, 1);
+    assert_eq!(m106.report.faces_failed, 0);
+    assert!((m106.report.surface_area - 6.0).abs() < 1e-9);
+
+    // 2. v700 SAT with bare counted header strings (no `@`), v700 entity tag `-1`, extra `$-1` owner ptr,
+    // trailing `out` on face, and trailing `@7 unknown` on edge.
+    let v700_sat = "\
+700 19 1 0
+9 Reference 12 ASM 232.0 NT 24 Wed Dec 30 00:00:00 2026
+1 1e-6 1e-10
+body $-1 -1 $-1 $1 $-1 $-1 #
+lump $-1 -1 $-1 $-1 $2 $0 #
+shell $-1 -1 $-1 $-1 $-1 $3 $-1 $1 #
+face $-1 -1 $-1 $-1 $4 $2 $-1 $5 forward double out #
+loop $-1 -1 $-1 $-1 $6 $3 #
+plane-surface $-1 -1 $-1 0 0 0 0 0 1 1 0 0 forward_v I I I I #
+coedge $-1 -1 $-1 $7 $8 $-1 $9 forward $4 $-1 #
+coedge $-1 -1 $-1 $8 $6 $-1 $10 forward $4 $-1 #
+coedge $-1 -1 $-1 $6 $7 $-1 $11 forward $4 $-1 #
+edge $-1 -1 $-1 $12 0 $13 10 $6 $14 forward @7 unknown #
+edge $-1 -1 $-1 $13 0 $15 10 $7 $14 forward @7 unknown #
+edge $-1 -1 $-1 $15 0 $12 10 $8 $14 forward @7 unknown #
+vertex $-1 -1 $-1 $9 $16 #
+vertex $-1 -1 $-1 $10 $17 #
+straight-curve $-1 -1 $-1 0 0 0 1 0 0 I I #
+vertex $-1 -1 $-1 $11 $18 #
+point $-1 -1 $-1 0 0 0 #
+point $-1 -1 $-1 10 0 0 #
+point $-1 -1 $-1 0 5 0 #
+End-of-ACIS-data
+";
+    let (doc700, rep700) = read_sat_str(v700_sat).expect("read v700 SAT");
+    assert_eq!(rep700.counts.kept_opaque, 0);
+    let m700 = &tessellate_document(&doc700, &TessellationOptions::default()).unwrap()[0];
+    assert_eq!(m700.report.faces_drawn, 1);
+    assert!((m700.report.surface_area - 25.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_trimmed_half_cylinder_semicircle_arc() {
+    // 180-degree trimmed half-cylinder sheet: radius R = 2.0, height H = 5.0
+    // Expected surface area = pi * R * H = 10 * pi.
+    let r = 2.0;
+    let h = 5.0;
+
+    let mut doc = AcisDocument::new(AcisHeader::default());
+    doc.push_record(EntityKind::Body(BodyData {
+        lump: Some(1),
+        wire: None,
+        transform: None,
+    })); // 0
+    doc.push_record(EntityKind::Lump(LumpData {
+        next_lump: None,
+        shell: Some(2),
+        body: Some(0),
+    })); // 1
+    doc.push_record(EntityKind::Shell(ShellData {
+        next_shell: None,
+        subshell: None,
+        face: Some(3),
+        wire: None,
+        lump: Some(1),
+    })); // 2
+    doc.push_record(EntityKind::Face(FaceData {
+        next_face: None,
+        loop_ref: Some(4),
+        shell: Some(2),
+        subshell: None,
+        surface: Some(5),
+        sense: Sense::Forward,
+        sidedness: Sidedness::Double,
+        stored_wireframe: Vec::new(),
+    })); // 3
+    doc.push_record(EntityKind::Loop(LoopData {
+        next_loop: None,
+        coedge: Some(6),
+        face: Some(3),
+    })); // 4
+    doc.push_record(EntityKind::ConeSurface(ConeSurfaceData {
+        root: [0.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        major_axis: [r, 0.0, 0.0],
+        radius_ratio: 1.0,
+        cos_angle: 1.0,
+        sin_angle: 0.0,
+        u_scale: r,
+        reverse_v: false,
+    })); // 5
+         // 4 coedges: 6 (bot arc 0..PI), 7 (up at -X), 8 (top arc PI..0), 9 (down at +X)
+    doc.push_record(EntityKind::Coedge(CoedgeData {
+        next_coedge: Some(7),
+        prev_coedge: Some(9),
+        partner_coedge: None,
+        edge: Some(10),
+        sense: Sense::Forward,
+        owner_loop_or_wire: Some(4),
+        pcurve: None,
+    })); // 6
+    doc.push_record(EntityKind::Coedge(CoedgeData {
+        next_coedge: Some(8),
+        prev_coedge: Some(6),
+        partner_coedge: None,
+        edge: Some(11),
+        sense: Sense::Forward,
+        owner_loop_or_wire: Some(4),
+        pcurve: None,
+    })); // 7
+    doc.push_record(EntityKind::Coedge(CoedgeData {
+        next_coedge: Some(9),
+        prev_coedge: Some(7),
+        partner_coedge: None,
+        edge: Some(12),
+        sense: Sense::Reversed,
+        owner_loop_or_wire: Some(4),
+        pcurve: None,
+    })); // 8
+    doc.push_record(EntityKind::Coedge(CoedgeData {
+        next_coedge: Some(6),
+        prev_coedge: Some(8),
+        partner_coedge: None,
+        edge: Some(13),
+        sense: Sense::Reversed,
+        owner_loop_or_wire: Some(4),
+        pcurve: None,
+    })); // 9
+
+    // 4 edges: 10, 11, 12, 13
+    doc.push_record(EntityKind::Edge(EdgeData {
+        start_vertex: Some(14),
+        start_param: Some(0.0),
+        end_vertex: Some(15),
+        end_param: Some(PI),
+        coedge: Some(6),
+        curve: Some(18),
+        sense: Sense::Forward,
+    })); // 10
+    doc.push_record(EntityKind::Edge(EdgeData {
+        start_vertex: Some(15),
+        start_param: Some(0.0),
+        end_vertex: Some(16),
+        end_param: Some(h),
+        coedge: Some(7),
+        curve: Some(19),
+        sense: Sense::Forward,
+    })); // 11
+    doc.push_record(EntityKind::Edge(EdgeData {
+        start_vertex: Some(17),
+        start_param: Some(0.0),
+        end_vertex: Some(16),
+        end_param: Some(PI),
+        coedge: Some(8),
+        curve: Some(20),
+        sense: Sense::Forward,
+    })); // 12
+    doc.push_record(EntityKind::Edge(EdgeData {
+        start_vertex: Some(14),
+        start_param: Some(0.0),
+        end_vertex: Some(17),
+        end_param: Some(h),
+        coedge: Some(9),
+        curve: Some(21),
+        sense: Sense::Forward,
+    })); // 13
+
+    // 4 vertices: 14=(r,0,0), 15=(-r,0,0), 16=(-r,0,h), 17=(r,0,h)
+    doc.push_record(EntityKind::Vertex(VertexData {
+        coedge_or_edge: Some(10),
+        point: Some(22),
+    })); // 14
+    doc.push_record(EntityKind::Vertex(VertexData {
+        coedge_or_edge: Some(10),
+        point: Some(23),
+    })); // 15
+    doc.push_record(EntityKind::Vertex(VertexData {
+        coedge_or_edge: Some(11),
+        point: Some(24),
+    })); // 16
+    doc.push_record(EntityKind::Vertex(VertexData {
+        coedge_or_edge: Some(12),
+        point: Some(25),
+    })); // 17
+
+    // 4 curves: 18, 19, 20, 21
+    doc.push_record(EntityKind::EllipseCurve(EllipseCurveData {
+        center: [0.0, 0.0, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        major_axis: [r, 0.0, 0.0],
+        radius_ratio: 1.0,
+        param_range: None,
+    })); // 18
+    doc.push_record(EntityKind::StraightCurve(StraightCurveData {
+        root: [-r, 0.0, 0.0],
+        dir: [0.0, 0.0, 1.0],
+        param_range: None,
+    })); // 19
+    doc.push_record(EntityKind::EllipseCurve(EllipseCurveData {
+        center: [0.0, 0.0, h],
+        normal: [0.0, 0.0, 1.0],
+        major_axis: [r, 0.0, 0.0],
+        radius_ratio: 1.0,
+        param_range: None,
+    })); // 20
+    doc.push_record(EntityKind::StraightCurve(StraightCurveData {
+        root: [r, 0.0, 0.0],
+        dir: [0.0, 0.0, 1.0],
+        param_range: None,
+    })); // 21
+
+    // 4 points: 22..=25
+    doc.push_record(EntityKind::Point(PointData {
+        coords: [r, 0.0, 0.0],
+    }));
+    doc.push_record(EntityKind::Point(PointData {
+        coords: [-r, 0.0, 0.0],
+    }));
+    doc.push_record(EntityKind::Point(PointData {
+        coords: [-r, 0.0, h],
+    }));
+    doc.push_record(EntityKind::Point(PointData {
+        coords: [r, 0.0, h],
+    }));
+
+    let (sab, _) = write_sab(&doc).unwrap();
+    let (doc_rt, _) = read_sab(&sab).unwrap();
+    let opts = TessellationOptions {
+        chord_tol: 0.002,
+        angle_tol_rad: 0.08,
+        max_subdivisions: 64,
+    };
+    let m = &tessellate_document(&doc_rt, &opts).unwrap()[0];
+    assert_eq!(m.report.faces_drawn, 1);
+    assert_eq!(m.report.faces_failed, 0);
+    let expected_area = PI * r * h;
+    assert!(
+        (m.report.surface_area - expected_area).abs() / expected_area < 0.01,
+        "half-cylinder area {} vs {expected_area}",
+        m.report.surface_area
+    );
+}
+
+#[test]
+fn test_cone_frustum_watertight_volume_and_area() {
+    // Tapered cone frustum: bottom R1 = 2.0 at z = 0, top R2 = 1.0 at z = 3.0
+    let r1: f64 = 2.0;
+    let r2: f64 = 1.0;
+    let h: f64 = 3.0;
+    let slant = ((r1 - r2) * (r1 - r2) + h * h).sqrt();
+    let sin_a = (r2 - r1) / slant;
+    let cos_a = h / slant;
+
+    let sat = format!(
+        "\
+700 0 1 0
+@16 nimer-cad-solids @8 ACIS 7.0 @24 Wed Dec 30 00:00:00 2026
+1000.0 1e-06 1e-10
+-0 body $-1 $1 $-1 $-1 #
+-1 lump $-1 $-1 $2 $0 #
+-2 shell $-1 $-1 $-1 $3 $-1 $1 #
+-3 face $-1 $4 $6 $2 $-1 $9 forward single #
+-4 face $-1 $5 $7 $2 $-1 $10 forward single #
+-5 face $-1 $-1 $8 $2 $-1 $11 forward single #
+-6 loop $-1 $12 $13 $3 #
+-7 loop $-1 $-1 $15 $4 #
+-8 loop $-1 $-1 $16 $5 #
+-9 cone-surface $-1 0 0 0 0 0 1 {r1} 0 0 1 I I {sin_a} {cos_a} 1.0 forward_v I I I I #
+-10 plane-surface $-1 0 0 0 0 0 -1 0 1 0 forward_v I I I I #
+-11 plane-surface $-1 0 0 {h} 0 0 1 1 0 0 forward_v I I I I #
+-12 loop $-1 $-1 $14 $3 #
+-13 coedge $-1 $13 $13 $15 $17 forward $6 $-1 #
+-14 coedge $-1 $14 $14 $16 $18 reversed $12 $-1 #
+-15 coedge $-1 $15 $15 $13 $17 reversed $7 $-1 #
+-16 coedge $-1 $16 $16 $14 $18 forward $8 $-1 #
+-17 edge $-1 $19 0.0 $19 {TAU} $13 $21 forward #
+-18 edge $-1 $20 0.0 $20 {TAU} $16 $22 forward #
+-19 vertex $-1 $17 $23 #
+-20 vertex $-1 $18 $24 #
+-21 ellipse-curve $-1 0 0 0 0 0 1 {r1} 0 0 1 I I #
+-22 ellipse-curve $-1 0 0 {h} 0 0 1 {r2} 0 0 1 I I #
+-23 point $-1 {r1} 0 0 #
+-24 point $-1 {r2} 0 {h} #
+End-of-ACIS-data
+"
+    );
+    let (doc, _) = read_sat_str(&sat).expect("read frustum SAT");
+    let opts = TessellationOptions {
+        chord_tol: 0.002,
+        angle_tol_rad: 0.08,
+        max_subdivisions: 96,
+    };
+    let (sab, _) = write_sab(&doc).unwrap();
+    let (doc_rt, _) = read_sab(&sab).unwrap();
+    let m = &tessellate_document(&doc_rt, &opts).unwrap()[0];
+    assert_eq!(m.report.faces_drawn, 3);
+    assert_eq!(m.report.faces_failed, 0);
+    assert!(m.report.is_closed);
+
+    let expected_vol = (PI * h / 3.0) * (r1 * r1 + r1 * r2 + r2 * r2);
+    let expected_area = PI * (r1 + r2) * slant + PI * (r1 * r1 + r2 * r2);
+    assert!(
+        (m.report.volume.unwrap() - expected_vol).abs() / expected_vol < 0.01,
+        "frustum vol {} vs {expected_vol}",
+        m.report.volume.unwrap()
+    );
+    assert!(
+        (m.report.surface_area - expected_area).abs() / expected_area < 0.01,
+        "frustum area {} vs {expected_area}",
+        m.report.surface_area
+    );
+}
+
+#[test]
+fn test_sphere_pole_cap_loop_and_hemisphere() {
+    // Upper hemisphere of radius R = 2.0: pole loop closes cleanly at +PI/2!
+    let r = 2.0;
+    let sat = format!(
+        "\
+700 0 1 0
+@16 nimer-cad-solids @8 ACIS 7.0 @24 Wed Dec 30 00:00:00 2026
+1000.0 1e-06 1e-10
+-0 body $-1 $1 $-1 $-1 #
+-1 lump $-1 $-1 $2 $0 #
+-2 shell $-1 $-1 $-1 $3 $-1 $1 #
+-3 face $-1 $4 $5 $2 $-1 $6 forward single #
+-4 face $-1 $-1 $7 $2 $-1 $8 forward single #
+-5 loop $-1 $-1 $9 $3 #
+-6 sphere-surface $-1 0 0 0 {r} I I 1 0 0 0 0 1 forward_v I I I I #
+-7 loop $-1 $-1 $10 $4 #
+-8 plane-surface $-1 0 0 0 0 0 -1 0 1 0 forward_v I I I I #
+-9 coedge $-1 $9 $9 $10 $11 forward $5 $-1 #
+-10 coedge $-1 $10 $10 $9 $11 reversed $7 $-1 #
+-11 edge $-1 $12 0.0 $12 {TAU} $9 $13 forward #
+-12 vertex $-1 $11 $14 #
+-13 ellipse-curve $-1 0 0 0 0 0 1 {r} 0 0 1 I I #
+-14 point $-1 {r} 0 0 #
+End-of-ACIS-data
+"
+    );
+    let (doc, _) = read_sat_str(&sat).expect("read hemisphere SAT");
+    let opts = TessellationOptions {
+        chord_tol: 0.002,
+        angle_tol_rad: 0.1,
+        max_subdivisions: 64,
+    };
+    let m = &tessellate_document(&doc, &opts).unwrap()[0];
+    assert_eq!(m.report.faces_drawn, 2);
+    assert_eq!(m.report.faces_failed, 0);
+    assert!(m.report.is_closed);
+    let expected_vol = (2.0 / 3.0) * PI * r * r * r;
+    let expected_area = 3.0 * PI * r * r;
+    assert!(
+        (m.report.volume.unwrap() - expected_vol).abs() / expected_vol < 0.015,
+        "hemisphere vol {} vs {expected_vol}",
+        m.report.volume.unwrap()
+    );
+    assert!(
+        (m.report.surface_area - expected_area).abs() / expected_area < 0.015,
+        "hemisphere area {} vs {expected_area}",
+        m.report.surface_area
+    );
+}
+
+#[test]
+fn test_torus_vortex_negative_minor_and_partial_u_periodic_elbow() {
+    let opts = TessellationOptions {
+        chord_tol: 0.003,
+        angle_tol_rad: 0.12,
+        max_subdivisions: 48,
+    };
+
+    // 1. Vortex/spindle torus (|minor_radius| > major_radius) with negative minor radius
+    let mut vortex_doc = AcisDocument::new(AcisHeader::default());
+    vortex_doc.push_record(EntityKind::Body(BodyData {
+        lump: Some(1),
+        wire: None,
+        transform: None,
+    }));
+    vortex_doc.push_record(EntityKind::Lump(LumpData {
+        next_lump: None,
+        shell: Some(2),
+        body: Some(0),
+    }));
+    vortex_doc.push_record(EntityKind::Shell(ShellData {
+        next_shell: None,
+        subshell: None,
+        face: Some(3),
+        wire: None,
+        lump: Some(1),
+    }));
+    vortex_doc.push_record(EntityKind::Face(FaceData {
+        next_face: None,
+        loop_ref: None,
+        shell: Some(2),
+        subshell: None,
+        surface: Some(4),
+        sense: Sense::Forward,
+        sidedness: Sidedness::Double,
+        stored_wireframe: Vec::new(),
+    }));
+    vortex_doc.push_record(EntityKind::TorusSurface(TorusSurfaceData {
+        center: [0.0, 0.0, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        major_radius: 0.2,
+        minor_radius: -0.385,
+        uv_oridir: [1.0, 0.0, 0.0],
+        reverse_v: false,
+    }));
+    let (v_sab, _) = write_sab(&vortex_doc).unwrap();
+    let (v_rt, _) = read_sab(&v_sab).unwrap();
+    let m_v = &tessellate_document(&v_rt, &opts).unwrap()[0];
+    assert_eq!(m_v.report.faces_drawn, 1);
+    assert_eq!(m_v.report.faces_failed, 0);
+    assert!(m_v.report.surface_area > 0.5 && m_v.report.surface_area.is_finite());
+
+    // 2. Partial 90-degree torus elbow defined by two `u`-periodic minor-circle loops
+    let r_maj = 3.0;
+    let r_min = 0.5;
+    let mut elbow = AcisDocument::new(AcisHeader::default());
+    elbow.push_record(EntityKind::Body(BodyData {
+        lump: Some(1),
+        wire: None,
+        transform: None,
+    })); // 0
+    elbow.push_record(EntityKind::Lump(LumpData {
+        next_lump: None,
+        shell: Some(2),
+        body: Some(0),
+    })); // 1
+    elbow.push_record(EntityKind::Shell(ShellData {
+        next_shell: None,
+        subshell: None,
+        face: Some(3),
+        wire: None,
+        lump: Some(1),
+    })); // 2
+    elbow.push_record(EntityKind::Face(FaceData {
+        next_face: None,
+        loop_ref: Some(4),
+        shell: Some(2),
+        subshell: None,
+        surface: Some(6),
+        sense: Sense::Forward,
+        sidedness: Sidedness::Double,
+        stored_wireframe: Vec::new(),
+    })); // 3
+    elbow.push_record(EntityKind::Loop(LoopData {
+        next_loop: Some(5),
+        coedge: Some(7),
+        face: Some(3),
+    })); // 4 (v=0 end ring)
+    elbow.push_record(EntityKind::Loop(LoopData {
+        next_loop: None,
+        coedge: Some(8),
+        face: Some(3),
+    })); // 5 (v=PI/2 end ring)
+    elbow.push_record(EntityKind::TorusSurface(TorusSurfaceData {
+        center: [0.0, 0.0, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        major_radius: r_maj,
+        minor_radius: r_min,
+        uv_oridir: [1.0, 0.0, 0.0],
+        reverse_v: false,
+    })); // 6
+    elbow.push_record(EntityKind::Coedge(CoedgeData {
+        next_coedge: Some(7),
+        prev_coedge: Some(7),
+        partner_coedge: None,
+        edge: Some(9),
+        sense: Sense::Forward,
+        owner_loop_or_wire: Some(4),
+        pcurve: None,
+    })); // 7
+    elbow.push_record(EntityKind::Coedge(CoedgeData {
+        next_coedge: Some(8),
+        prev_coedge: Some(8),
+        partner_coedge: None,
+        edge: Some(10),
+        sense: Sense::Reversed,
+        owner_loop_or_wire: Some(5),
+        pcurve: None,
+    })); // 8
+    elbow.push_record(EntityKind::Edge(EdgeData {
+        start_vertex: Some(11),
+        start_param: Some(0.0),
+        end_vertex: Some(11),
+        end_param: Some(TAU),
+        coedge: Some(7),
+        curve: Some(13),
+        sense: Sense::Forward,
+    })); // 9
+    elbow.push_record(EntityKind::Edge(EdgeData {
+        start_vertex: Some(12),
+        start_param: Some(0.0),
+        end_vertex: Some(12),
+        end_param: Some(TAU),
+        coedge: Some(8),
+        curve: Some(14),
+        sense: Sense::Forward,
+    })); // 10
+    elbow.push_record(EntityKind::Vertex(VertexData {
+        coedge_or_edge: Some(9),
+        point: Some(15),
+    })); // 11
+    elbow.push_record(EntityKind::Vertex(VertexData {
+        coedge_or_edge: Some(10),
+        point: Some(16),
+    })); // 12
+    elbow.push_record(EntityKind::EllipseCurve(EllipseCurveData {
+        center: [r_maj, 0.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        major_axis: [r_min, 0.0, 0.0],
+        radius_ratio: 1.0,
+        param_range: None,
+    })); // 13
+    elbow.push_record(EntityKind::EllipseCurve(EllipseCurveData {
+        center: [0.0, r_maj, 0.0],
+        normal: [-1.0, 0.0, 0.0],
+        major_axis: [0.0, r_min, 0.0],
+        radius_ratio: 1.0,
+        param_range: None,
+    })); // 14
+    elbow.push_record(EntityKind::Point(PointData {
+        coords: [r_maj + r_min, 0.0, 0.0],
+    })); // 15
+    elbow.push_record(EntityKind::Point(PointData {
+        coords: [0.0, r_maj + r_min, 0.0],
+    })); // 16
+
+    let m_e = &tessellate_document(&elbow, &opts).unwrap()[0];
+    assert_eq!(m_e.report.faces_drawn, 1);
+    assert_eq!(m_e.report.faces_failed, 0);
+    // 1/4 of full torus area `4 * PI^2 * R * r` = `PI^2 * R * r`
+    let expected_elbow_area = PI * PI * r_maj * r_min;
+    assert!(
+        (m_e.report.surface_area - expected_elbow_area).abs() / expected_elbow_area < 0.02,
+        "elbow area {} vs {expected_elbow_area}",
+        m_e.report.surface_area
+    );
+}
+
+#[test]
+fn test_nurbs_exact_spl_sur_nonsquare_and_ref_backreference() {
+    use nimer_cad_solids::sab::{
+        TAG_DOUBLE, TAG_ENUM_LONG, TAG_FALSE, TAG_IDENT, TAG_LONG, TAG_POINTER, TAG_RECORD_END,
+        TAG_SUBTYPE_CLOSE, TAG_SUBTYPE_IDENT, TAG_SUBTYPE_OPEN, TAG_TRUE, TAG_UTF8_U8,
+    };
+
+    // Synthesize a non-square 5x4 rational `exact_spl_sur` (nu=5, nv=4, deg 3x3) using ASM SAB v2 encoding:
+    // - `nurbs` + `both` rationality marker
+    // - double-count-first knot header (`num_knots_u=3, num_knots_v=2`)
+    // - `v`-outer, `u`-inner control net order
+    // - followed by a second `spline-surface` referencing `{ ref 0 }`!
+    let push_s8 = |buf: &mut Vec<u8>, tag: u8, s: &str| {
+        buf.push(tag);
+        buf.push(s.len() as u8);
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_ptr = |buf: &mut Vec<u8>, p: i32| {
+        buf.push(TAG_POINTER);
+        buf.extend_from_slice(&p.to_le_bytes());
+    };
+    let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+        buf.push(TAG_LONG);
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_enum = |buf: &mut Vec<u8>, v: i32| {
+        buf.push(TAG_ENUM_LONG);
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_f64 = |buf: &mut Vec<u8>, v: f64| {
+        buf.push(TAG_DOUBLE);
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"ASM BinaryFile4");
+    raw.extend_from_slice(&22300u32.to_le_bytes());
+    raw.extend_from_slice(&7u32.to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    push_s8(&mut raw, TAG_UTF8_U8, "synth-nurbs");
+    push_s8(&mut raw, TAG_UTF8_U8, "ASM 223.0");
+    push_s8(&mut raw, TAG_UTF8_U8, "Wed Dec 30 00:00:00 2026");
+    push_f64(&mut raw, 1.0);
+    push_f64(&mut raw, 1e-6);
+    push_f64(&mut raw, 1e-10);
+
+    // $0 body -> lump=$1
+    push_s8(&mut raw, TAG_IDENT, "body");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    raw.push(TAG_RECORD_END);
+    // $1 lump -> shell=$2, body=$0
+    push_s8(&mut raw, TAG_IDENT, "lump");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 2);
+    push_ptr(&mut raw, 0);
+    raw.push(TAG_RECORD_END);
+    // $2 shell -> face=$3, lump=$1
+    push_s8(&mut raw, TAG_IDENT, "shell");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 3);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 1);
+    raw.push(TAG_RECORD_END);
+    // $3 face -> next=$4, surf=$5
+    push_s8(&mut raw, TAG_IDENT, "face");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 4);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 2);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 5);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_TRUE);
+    raw.push(TAG_RECORD_END);
+    // $4 face -> next=$-1, surf=$6 (`{ ref 0 }`!)
+    push_s8(&mut raw, TAG_IDENT, "face");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 2);
+    push_ptr(&mut raw, -1);
+    push_ptr(&mut raw, 6);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_TRUE);
+    raw.push(TAG_RECORD_END);
+
+    // $5 spline-surface: `exact_spl_sur`, 5x4 rational (`nurbs` + `both`), double-count knots (3, 2)
+    push_s8(&mut raw, TAG_SUBTYPE_IDENT, "spline");
+    push_s8(&mut raw, TAG_IDENT, "surface");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_SUBTYPE_OPEN);
+    push_s8(&mut raw, TAG_IDENT, "exact_spl_sur");
+    push_i32(&mut raw, 20900);
+    push_enum(&mut raw, 0);
+    push_s8(&mut raw, TAG_IDENT, "nurbs");
+    push_i32(&mut raw, 3);
+    push_i32(&mut raw, 3);
+    push_s8(&mut raw, TAG_IDENT, "both");
+    push_enum(&mut raw, 0);
+    push_enum(&mut raw, 0);
+    push_enum(&mut raw, 0);
+    push_enum(&mut raw, 0);
+    push_i32(&mut raw, 3); // num_knots_u: (0,3),(0.5,1),(1,3) -> sum=7 -> nu = 7+1-3 = 5
+    push_i32(&mut raw, 2); // num_knots_v: (0,3),(1,3) -> sum=6 -> nv = 6+1-3 = 4
+    push_f64(&mut raw, 0.0);
+    push_i32(&mut raw, 3);
+    push_f64(&mut raw, 0.5);
+    push_i32(&mut raw, 1);
+    push_f64(&mut raw, 1.0);
+    push_i32(&mut raw, 3);
+    push_f64(&mut raw, 0.0);
+    push_i32(&mut raw, 3);
+    push_f64(&mut raw, 1.0);
+    push_i32(&mut raw, 3);
+    for iv in 0..4usize {
+        for iu in 0..5usize {
+            let x = iu as f64;
+            let y = iv as f64;
+            let z = if (1..=3).contains(&iu) && (1..=2).contains(&iv) {
+                1.5
+            } else {
+                0.0
+            };
+            push_f64(&mut raw, x);
+            push_f64(&mut raw, y);
+            push_f64(&mut raw, z);
+            push_f64(&mut raw, if z > 0.0 { 1.5 } else { 1.0 });
+        }
+    }
+    push_f64(&mut raw, 0.0);
+    raw.push(TAG_SUBTYPE_CLOSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_RECORD_END);
+
+    // $6 spline-surface: `{ ref 0 }` resolving to $5's `exact_spl_sur`!
+    push_s8(&mut raw, TAG_SUBTYPE_IDENT, "spline");
+    push_s8(&mut raw, TAG_IDENT, "surface");
+    push_ptr(&mut raw, -1);
+    push_i32(&mut raw, -1);
+    push_ptr(&mut raw, -1);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_SUBTYPE_OPEN);
+    push_s8(&mut raw, TAG_IDENT, "ref");
+    push_i32(&mut raw, 0);
+    raw.push(TAG_SUBTYPE_CLOSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_FALSE);
+    raw.push(TAG_RECORD_END);
+
+    push_s8(&mut raw, TAG_IDENT, "End-of-ASM-data");
+
+    let (doc, rep) = read_solid_bytes(&raw).expect("read non-square NURBS + ref");
+    assert_eq!(rep.counts.kept_opaque, 0);
+    match &doc.records[5].kind {
+        EntityKind::SplineSurface(sp) => {
+            assert_eq!(sp.poles.len(), 5);
+            assert_eq!(sp.poles[0].len(), 4);
+            assert!((sp.poles[4][3][0] - 4.0).abs() < 1e-12);
+            assert!((sp.poles[4][3][1] - 3.0).abs() < 1e-12);
+        }
+        other => panic!("expected SplineSurface on $5, got {other:?}"),
+    }
+    assert!(matches!(doc.records[6].kind, EntityKind::SplineSurface(_)));
+    let m = &tessellate_document(&doc, &TessellationOptions::default()).unwrap()[0];
+    assert_eq!(m.report.faces_drawn, 2);
+    assert_eq!(m.report.faces_failed, 0);
+    assert!(m.report.aabb.max[0] > 3.9 && m.report.aabb.max[1] > 2.9 && m.report.aabb.max[2] > 0.5);
 }

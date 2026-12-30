@@ -40,13 +40,6 @@ fn point_in_or_on_ccw_tri(a: [f64; 2], b: [f64; 2], c: [f64; 2], p: [f64; 2]) ->
         && orient2d_exact(c, a, p) >= -1e-15
 }
 
-#[inline]
-fn point_strictly_in_ccw_tri(a: [f64; 2], b: [f64; 2], c: [f64; 2], p: [f64; 2]) -> bool {
-    orient2d_exact(a, b, p) > 1e-12
-        && orient2d_exact(b, c, p) > 1e-12
-        && orient2d_exact(c, a, p) > 1e-12
-}
-
 /// Exact point-in-polygon winding/crossing check in 2D UV space.
 pub fn point_inside_uv_polygon(loop_pts: &[UvVertex], p: [f64; 2]) -> bool {
     let n = loop_pts.len();
@@ -345,7 +338,9 @@ fn ear_clip_simple_polygon(poly: &[UvVertex]) -> Result<Vec<[usize; 3]>, SolidEr
             continue;
         }
 
-        // Relaxed fallback for nearly-collinear CAD tolerances: clip smallest positive/near-zero convex corner
+        // Relaxed fallback for nearly-collinear CAD tolerances: clip smallest positive/near-zero convex corner,
+        // or if all remaining corners exhibit slight projection jitter, collapse any acute hairpin spike or
+        // pick the least-concave valid corner without emitting inverted triangles.
         let mut fallback_pos: Option<(usize, f64)> = None;
         for idx in 0..m {
             let prev = active[(idx + m - 1) % m];
@@ -365,9 +360,66 @@ fn ear_clip_simple_polygon(poly: &[UvVertex]) -> Result<Vec<[usize; 3]>, SolidEr
             }
             active.remove(ear_pos);
         } else {
-            return Err(SolidError::InvalidGeometry(
-                "self-intersecting or unrecoverable UV trimming loop".to_string(),
-            ));
+            // Try collapsing a folded-back hairline spike (`dot(ab, bc) < -0.9995 * |ab| * |bc|`)
+            let mut spike_pos: Option<(usize, f64)> = None;
+            for idx in 0..m {
+                let prev = active[(idx + m - 1) % m];
+                let curr = active[idx];
+                let next = active[(idx + 1) % m];
+                let ab = sub2(poly[curr].uv, poly[prev].uv);
+                let bc = sub2(poly[next].uv, poly[curr].uv);
+                let lab = (ab[0] * ab[0] + ab[1] * ab[1]).sqrt();
+                let lbc = (bc[0] * bc[0] + bc[1] * bc[1]).sqrt();
+                if lab > 1e-14 && lbc > 1e-14 {
+                    let cos_turn = (ab[0] * bc[0] + ab[1] * bc[1]) / (lab * lbc);
+                    if cos_turn < -0.9995 && spike_pos.map_or(true, |(_, best_c)| cos_turn < best_c)
+                    {
+                        spike_pos = Some((idx, cos_turn));
+                    }
+                }
+            }
+            if let Some((sp_idx, _)) = spike_pos {
+                active.remove(sp_idx);
+            } else {
+                // Find the maximum-area2 corner with strictly empty interior or smallest negative jitter
+                // relative to the polygon's UV bounding diagonal squared.
+                let mut u_min = f64::INFINITY;
+                let mut u_max = f64::NEG_INFINITY;
+                let mut v_min = f64::INFINITY;
+                let mut v_max = f64::NEG_INFINITY;
+                for &idx_v in &active {
+                    let uv = poly[idx_v].uv;
+                    u_min = u_min.min(uv[0]);
+                    u_max = u_max.max(uv[0]);
+                    v_min = v_min.min(uv[1]);
+                    v_max = v_max.max(uv[1]);
+                }
+                let diag2 = ((u_max - u_min).powi(2) + (v_max - v_min).powi(2)).max(1e-12);
+                let scale_tol = 1e-5 * diag2;
+                let mut best_rel: Option<(usize, f64)> = None;
+                for idx in 0..m {
+                    let prev = active[(idx + m - 1) % m];
+                    let curr = active[idx];
+                    let next = active[(idx + 1) % m];
+                    let area2 = orient2d_exact(poly[prev].uv, poly[curr].uv, poly[next].uv);
+                    if area2 >= -scale_tol && best_rel.map_or(true, |(_, best_a)| area2 > best_a) {
+                        best_rel = Some((idx, area2));
+                    }
+                }
+                if let Some((ear_pos, area2)) = best_rel {
+                    let prev = active[(ear_pos + m - 1) % m];
+                    let curr = active[ear_pos];
+                    let next = active[(ear_pos + 1) % m];
+                    if area2 > 1e-16 {
+                        tris.push([prev, curr, next]);
+                    }
+                    active.remove(ear_pos);
+                } else {
+                    return Err(SolidError::InvalidGeometry(
+                        "self-intersecting or unrecoverable UV trimming loop".to_string(),
+                    ));
+                }
+            }
         }
     }
 
@@ -390,20 +442,30 @@ fn edge_key(a: usize, b: usize) -> (usize, usize) {
     }
 }
 
-/// Runs Lawson Constrained Delaunay edge flips (`incircle_exact`) on all non-constrained interior edges.
+/// Runs Lawson Constrained Delaunay edge flips (`incircle_exact`) on all non-constrained interior edges
+/// using an `O(T)` half-edge adjacency map.
 fn lawson_delaunay_flips(
     pts: &[UvVertex],
     tris: &mut [[usize; 3]],
     locked_edges: &HashSet<(usize, usize)>,
 ) {
+    use std::collections::HashMap;
     let num_tris = tris.len();
     if num_tris < 2 {
         return;
     }
-    let max_passes = 8usize;
+    let max_passes = 64usize;
+    let mut half_edges: HashMap<(usize, usize), (usize, usize)> =
+        HashMap::with_capacity(num_tris * 3);
     for _ in 0..max_passes {
+        half_edges.clear();
+        for (ti, tri) in tris.iter().enumerate() {
+            for e in 0..3 {
+                half_edges.insert((tri[e], tri[(e + 1) % 3]), (ti, e));
+            }
+        }
         let mut flipped_any = false;
-        'outer_pass: for i in 0..num_tris {
+        for i in 0..num_tris {
             for e_i in 0..3 {
                 let a = tris[i][e_i];
                 let b = tris[i][(e_i + 1) % 3];
@@ -411,28 +473,41 @@ fn lawson_delaunay_flips(
                 if locked_edges.contains(&edge_key(a, b)) {
                     continue;
                 }
-                // Find opposing triangle sharing directed half-edge `b -> a`
-                for j in (i + 1)..num_tris {
-                    for e_j in 0..3 {
-                        if tris[j][e_j] == b && tris[j][(e_j + 1) % 3] == a {
-                            let d = tris[j][(e_j + 2) % 3];
-                            let pa = pts[a].uv;
-                            let pb = pts[b].uv;
-                            let pc = pts[c].uv;
-                            let pd = pts[d].uv;
+                let Some(&(j, e_j)) = half_edges.get(&(b, a)) else {
+                    continue;
+                };
+                if j <= i {
+                    continue;
+                }
+                // Verify adjacency wasn't invalidated by an earlier flip in this pass
+                if tris[j][e_j] != b || tris[j][(e_j + 1) % 3] != a {
+                    continue;
+                }
+                let d = tris[j][(e_j + 2) % 3];
+                let pa = pts[a].uv;
+                let pb = pts[b].uv;
+                let pc = pts[c].uv;
+                let pd = pts[d].uv;
 
-                            // Ensure quad (c, a, d, b) is strictly convex before flipping (a, b) -> (c, d)
-                            if orient2d_exact(pc, pa, pd) > 1e-14
-                                && orient2d_exact(pd, pb, pc) > 1e-14
-                                && incircle_exact(pa, pb, pc, pd) > 1e-14
-                            {
-                                tris[i] = [c, a, d];
-                                tris[j] = [d, b, c];
-                                flipped_any = true;
-                                continue 'outer_pass;
-                            }
-                        }
+                // Ensure quad (c, a, d, b) is strictly convex before flipping (a, b) -> (c, d)
+                if orient2d_exact(pc, pa, pd) > 1e-14
+                    && orient2d_exact(pd, pb, pc) > 1e-14
+                    && incircle_exact(pa, pb, pc, pd) > 1e-14
+                {
+                    half_edges.remove(&(a, b));
+                    half_edges.remove(&(b, c));
+                    half_edges.remove(&(c, a));
+                    half_edges.remove(&(b, a));
+                    half_edges.remove(&(a, d));
+                    half_edges.remove(&(d, b));
+                    tris[i] = [c, a, d];
+                    tris[j] = [d, b, c];
+                    for e in 0..3 {
+                        half_edges.insert((tris[i][e], tris[i][(e + 1) % 3]), (i, e));
+                        half_edges.insert((tris[j][e], tris[j][(e + 1) % 3]), (j, e));
                     }
+                    flipped_any = true;
+                    break;
                 }
             }
         }
@@ -527,18 +602,59 @@ pub fn triangulate_uv_region(
 
     lawson_delaunay_flips(&merged_poly, &mut raw_tris, &locked_edges);
 
-    // Insert interior Steiner points (strictly inside a triangle -> 1-to-3 split, never splitting boundary edges!)
+    // Insert interior Steiner points:
+    // - Strictly inside a triangle -> 1-to-3 split
+    // - On a non-locked interior edge shared by two triangles -> 2-to-4 split
+    // (critical for regular (u, v) grid Steiner points that align on previously created edges!)
+    // Run Lawson edge flips ONCE after all Steiner points are inserted for O(T) performance!
+    let mut inserted_any = false;
+    let on_edge_tol = 1e-10;
     for &sp in steiner_points {
         let mut containing_tri: Option<usize> = None;
+        let mut edge_hit: Option<(usize, usize)> = None;
+        let mut too_close_to_vert = false;
+
         for (ti, tri) in raw_tris.iter().enumerate() {
             let pa = merged_poly[tri[0]].uv;
             let pb = merged_poly[tri[1]].uv;
             let pc = merged_poly[tri[2]].uv;
-            if point_strictly_in_ccw_tri(pa, pb, pc, sp.uv) {
+            if dist2(pa, sp.uv) <= 1e-10 || dist2(pb, sp.uv) <= 1e-10 || dist2(pc, sp.uv) <= 1e-10 {
+                too_close_to_vert = true;
+                break;
+            }
+            let o0 = orient2d_exact(pa, pb, sp.uv);
+            let o1 = orient2d_exact(pb, pc, sp.uv);
+            let o2 = orient2d_exact(pc, pa, sp.uv);
+            if o0 > on_edge_tol && o1 > on_edge_tol && o2 > on_edge_tol {
                 containing_tri = Some(ti);
                 break;
             }
+            if o0 >= -on_edge_tol && o1 >= -on_edge_tol && o2 >= -on_edge_tol {
+                // On one of the 3 edges (never split locked boundary edges)
+                let e_idx = if o0.abs() <= on_edge_tol {
+                    Some(0)
+                } else if o1.abs() <= on_edge_tol {
+                    Some(1)
+                } else if o2.abs() <= on_edge_tol {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(e) = e_idx {
+                    let va = tri[e];
+                    let vb = tri[(e + 1) % 3];
+                    if !locked_edges.contains(&edge_key(va, vb)) {
+                        edge_hit = Some((ti, e));
+                        break;
+                    }
+                }
+            }
         }
+
+        if too_close_to_vert {
+            continue;
+        }
+
         if let Some(ti) = containing_tri {
             let [a, b, c] = raw_tris[ti];
             let s_idx = merged_poly.len();
@@ -546,8 +662,33 @@ pub fn triangulate_uv_region(
             raw_tris[ti] = [a, b, s_idx];
             raw_tris.push([b, c, s_idx]);
             raw_tris.push([c, a, s_idx]);
-            lawson_delaunay_flips(&merged_poly, &mut raw_tris, &locked_edges);
+            inserted_any = true;
+        } else if let Some((ti, e)) = edge_hit {
+            let a = raw_tris[ti][e];
+            let b = raw_tris[ti][(e + 1) % 3];
+            let c = raw_tris[ti][(e + 2) % 3];
+            // Find opposing triangle sharing directed half-edge `b -> a`
+            let opp = raw_tris.iter().enumerate().find_map(|(tj, tri)| {
+                if tj == ti {
+                    return None;
+                }
+                (0..3)
+                    .find(|&ej| tri[ej] == b && tri[(ej + 1) % 3] == a)
+                    .map(|ej| (tj, tri[(ej + 2) % 3]))
+            });
+            if let Some((tj, d)) = opp {
+                let s_idx = merged_poly.len();
+                merged_poly.push(sp);
+                raw_tris[ti] = [a, s_idx, c];
+                raw_tris.push([s_idx, b, c]);
+                raw_tris[tj] = [b, s_idx, d];
+                raw_tris.push([s_idx, a, d]);
+                inserted_any = true;
+            }
         }
+    }
+    if inserted_any {
+        lawson_delaunay_flips(&merged_poly, &mut raw_tris, &locked_edges);
     }
 
     // Filter out collapsed 3D triangles (such as degenerate pole/apex edge twins)
