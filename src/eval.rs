@@ -612,10 +612,18 @@ pub fn project_point_to_surface_uv(
             let dom = surface_domain(kind)?;
             let [u0, u1] = dom.u_bounds.unwrap_or([0.0, 1.0]);
             let [v0, v1] = dom.v_bounds.unwrap_or([0.0, 1.0]);
+            let bound_param = |val: f64, lo: f64, hi: f64, period: Option<f64>| -> f64 {
+                if let Some(p) = period {
+                    if p > 1e-12 {
+                        return lo + (val - lo).rem_euclid(p);
+                    }
+                }
+                val.clamp(lo, hi)
+            };
 
             let refine_gn = |u_init: f64, v_init: f64| -> (f64, f64, f64) {
-                let mut u = u_init.clamp(u0, u1);
-                let mut v = v_init.clamp(v0, v1);
+                let mut u = bound_param(u_init, u0, u1, dom.u_period);
+                let mut v = bound_param(v_init, v0, v1, dom.v_period);
                 let mut err2 = eval_surface(kind, u, v)
                     .map(|s| len_sq3(sub3(s.pos, pt)))
                     .unwrap_or(f64::INFINITY);
@@ -642,8 +650,8 @@ pub fn project_point_to_surface_uv(
                     let mut alpha = 1.0;
                     let mut improved = false;
                     for _ in 0..6 {
-                        let nu = (u - alpha * du_step).clamp(u0, u1);
-                        let nv = (v - alpha * dv_step).clamp(v0, v1);
+                        let nu = bound_param(u - alpha * du_step, u0, u1, dom.u_period);
+                        let nv = bound_param(v - alpha * dv_step, v0, v1, dom.v_period);
                         if let Ok(ns) = eval_surface(kind, nu, nv) {
                             let nerr2 = len_sq3(sub3(ns.pos, pt));
                             if nerr2 <= err2 {

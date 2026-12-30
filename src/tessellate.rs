@@ -275,25 +275,31 @@ pub fn tessellate_body(
         }
     }
 
+    let mut edge_errors: HashMap<usize, String> = HashMap::new();
     for c_start in all_coedge_chains {
         let coedges = collect_coedge_ring(doc, c_start);
         for cid in coedges {
             if let Some(EntityKind::Coedge(ce)) = doc.get(Some(cid)).map(|r| &r.kind) {
                 if let Some(eid) = ce.edge {
                     if let std::collections::hash_map::Entry::Vacant(e) = edge_cache.entry(eid) {
-                        if let Ok(disc) = discretize_topological_edge(
+                        match discretize_topological_edge(
                             doc,
                             eid,
                             opts,
                             &mut local_vertices,
                             &mut vertex_map,
                         ) {
-                            for w in disc.v3d_indices.windows(2) {
-                                if w[0] != w[1] {
-                                    brep_edge_segments.push([w[0], w[1]]);
+                            Ok(disc) => {
+                                for w in disc.v3d_indices.windows(2) {
+                                    if w[0] != w[1] {
+                                        brep_edge_segments.push([w[0], w[1]]);
+                                    }
                                 }
+                                e.insert(disc);
                             }
-                            e.insert(disc);
+                            Err(err) => {
+                                edge_errors.entry(eid).or_insert_with(|| err.to_string());
+                            }
                         }
                     }
                 }
@@ -347,7 +353,7 @@ pub fn tessellate_body(
             Ok(_) => {
                 // Honest stored-wireframe & edge-loop fallback.
                 faces_failed += 1;
-                let reason = tessellate_single_face_err_reason(doc, face)
+                let reason = tessellate_single_face_err_reason(doc, face, &edge_errors)
                     .unwrap_or_else(|| "face triangulation produced 0 triangles".to_string());
                 let fallback_polys =
                     collect_face_fallback_polylines(doc, face, &edge_cache, &local_vertices);
@@ -368,8 +374,8 @@ pub fn tessellate_body(
             Err(err) => {
                 // Honest stored-wireframe & edge-loop fallback.
                 faces_failed += 1;
-                let reason =
-                    tessellate_single_face_err_reason(doc, face).unwrap_or_else(|| err.to_string());
+                let reason = tessellate_single_face_err_reason(doc, face, &edge_errors)
+                    .unwrap_or_else(|| err.to_string());
                 let fallback_polys =
                     collect_face_fallback_polylines(doc, face, &edge_cache, &local_vertices);
                 let polyline_count = fallback_polys.len();
@@ -566,12 +572,45 @@ fn collect_face_fallback_polylines(
     fallback_polys
 }
 
-fn tessellate_single_face_err_reason(doc: &AcisDocument, face: &FaceData) -> Option<String> {
+fn tessellate_single_face_err_reason(
+    doc: &AcisDocument,
+    face: &FaceData,
+    edge_errors: &HashMap<usize, String>,
+) -> Option<String> {
     let Some(surf_rec) = doc.get(face.surface) else {
         return Some("missing surface reference".to_string());
     };
     if let EntityKind::Unknown(u) = &surf_rec.kind {
         return Some(format!("unsupported surface type '{}'", u.type_name));
+    }
+    if !edge_errors.is_empty() {
+        let mut lids = Vec::new();
+        collect_chain_ids(
+            doc,
+            face.loop_ref,
+            |k| match k {
+                EntityKind::Loop(lp) => lp.next_loop,
+                _ => None,
+            },
+            &mut lids,
+        );
+        for lp_id in lids {
+            if let Some(EntityKind::Loop(lp)) = doc.get(Some(lp_id)).map(|r| &r.kind) {
+                if let Some(c0) = lp.coedge {
+                    for cid in collect_coedge_ring(doc, c0) {
+                        if let Some(EntityKind::Coedge(ce)) = doc.get(Some(cid)).map(|r| &r.kind) {
+                            if let Some(eid) = ce.edge {
+                                if let Some(msg) = edge_errors.get(&eid) {
+                                    return Some(format!(
+                                        "edge #{eid} curve tessellation failed: {msg}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     None
 }
@@ -935,22 +974,22 @@ fn tessellate_single_face(
 
     // Build `(outer_uv_loop, hole_uv_loops)` regions to triangulate!
     let regions: Vec<(Vec<UvVertex>, Vec<Vec<UvVertex>>)> = if !v_periodic_loops.is_empty() {
-        vec![build_periodic_v_band_region(
+        build_periodic_v_band_regions(
             surf,
             face.sense,
             &v_periodic_loops,
             &standard_loops,
             opts,
             local_vertices,
-        )?]
+        )?
     } else if !u_periodic_loops.is_empty() {
-        vec![build_periodic_u_band_region(
+        build_periodic_u_band_regions(
             surf,
             &u_periodic_loops,
             &standard_loops,
             opts,
             local_vertices,
-        )?]
+        )?
     } else {
         classify_outer_and_hole_uv_loops(standard_loops)?
     };
@@ -1152,6 +1191,84 @@ fn project_loop_to_uv(
 /// Bridges 1 or 2 circumferential `v`-periodic loops (`|Δv| ≈ 2π`, e.g., cylinder/cone top & bottom circles,
 /// cone base + apex, sphere cap + pole) into a single simple closed 2D UV polygon sharing identical 3D
 /// vertex indices along the left and right virtual seam!
+fn build_periodic_v_band_regions(
+    surf: &EntityKind,
+    face_sense: Sense,
+    v_loops: &[ProjectedLoop],
+    hole_candidates: &[Vec<UvVertex>],
+    opts: &TessellationOptions,
+    local_vertices: &mut Vec<[f64; 3]>,
+) -> Result<Vec<UvRegion>, SolidError> {
+    if v_loops.len() <= 2 {
+        return Ok(vec![build_periodic_v_band_region(
+            surf,
+            face_sense,
+            v_loops,
+            hole_candidates,
+            opts,
+            local_vertices,
+        )?]);
+    }
+    let avg_u = |pl: &ProjectedLoop| -> f64 {
+        pl.vertices.iter().map(|p| p.uv[0]).sum::<f64>() / (pl.vertices.len().max(1) as f64)
+    };
+    let mut sorted: Vec<ProjectedLoop> = v_loops.to_vec();
+    sorted.sort_by(|a, b| avg_u(a).total_cmp(&avg_u(b)));
+    let mut bands: Vec<(f64, f64, Vec<ProjectedLoop>)> = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        if i + 1 < sorted.len() {
+            let u0 = avg_u(&sorted[i]);
+            let u1 = avg_u(&sorted[i + 1]);
+            bands.push((u0, u1, vec![sorted[i].clone(), sorted[i + 1].clone()]));
+            i += 2;
+        } else {
+            let u0 = avg_u(&sorted[i]);
+            bands.push((u0, u0, vec![sorted[i].clone()]));
+            i += 1;
+        }
+    }
+    let mut band_holes: Vec<Vec<Vec<UvVertex>>> = vec![Vec::new(); bands.len()];
+    for h in hole_candidates {
+        let hu = h.iter().map(|p| p.uv[0]).sum::<f64>() / (h.len().max(1) as f64);
+        let best = bands
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = if hu < a.0 {
+                    a.0 - hu
+                } else if hu > a.1 {
+                    hu - a.1
+                } else {
+                    0.0
+                };
+                let db = if hu < b.0 {
+                    b.0 - hu
+                } else if hu > b.1 {
+                    hu - b.1
+                } else {
+                    0.0
+                };
+                da.total_cmp(&db)
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        band_holes[best].push(h.clone());
+    }
+    let mut out = Vec::with_capacity(bands.len());
+    for (idx, (_, _, pair)) in bands.into_iter().enumerate() {
+        out.push(build_periodic_v_band_region(
+            surf,
+            face_sense,
+            &pair,
+            &band_holes[idx],
+            opts,
+            local_vertices,
+        )?);
+    }
+    Ok(out)
+}
+
 fn build_periodic_v_band_region(
     surf: &EntityKind,
     face_sense: Sense,
@@ -1355,6 +1472,88 @@ fn build_periodic_v_band_region(
 
 /// Bridges 2 `u`-periodic loops (`|Δu| ≈ 2π`, e.g., minor-tube circular ends of a torus elbow)
 /// into a single simple closed 2D UV polygon sharing identical 3D vertices along the virtual seam.
+fn build_periodic_u_band_regions(
+    surf: &EntityKind,
+    u_loops: &[ProjectedLoop],
+    hole_candidates: &[Vec<UvVertex>],
+    opts: &TessellationOptions,
+    local_vertices: &mut Vec<[f64; 3]>,
+) -> Result<Vec<UvRegion>, SolidError> {
+    if u_loops.len() <= 2 {
+        return Ok(vec![build_periodic_u_band_region(
+            surf,
+            u_loops,
+            hole_candidates,
+            opts,
+            local_vertices,
+        )?]);
+    }
+    let avg_v_raw = |pl: &ProjectedLoop| -> f64 {
+        pl.vertices.iter().map(|p| p.uv[1]).sum::<f64>() / (pl.vertices.len().max(1) as f64)
+    };
+    let ref_v = avg_v_raw(&u_loops[0]);
+    let mut sorted: Vec<(f64, ProjectedLoop)> = u_loops
+        .iter()
+        .map(|pl| {
+            let v = unwrap_periodic_angle(avg_v_raw(pl), ref_v, TAU);
+            (v, pl.clone())
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut bands: Vec<(f64, f64, Vec<ProjectedLoop>)> = Vec::new();
+    let mut i = 0;
+    while i + 1 < sorted.len() {
+        bands.push((
+            sorted[i].0,
+            sorted[i + 1].0,
+            vec![sorted[i].1.clone(), sorted[i + 1].1.clone()],
+        ));
+        i += 2;
+    }
+    let mut band_holes: Vec<Vec<Vec<UvVertex>>> = vec![Vec::new(); bands.len()];
+    for h in hole_candidates {
+        let hv = unwrap_periodic_angle(
+            h.iter().map(|p| p.uv[1]).sum::<f64>() / (h.len().max(1) as f64),
+            ref_v,
+            TAU,
+        );
+        let best = bands
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = if hv < a.0 {
+                    a.0 - hv
+                } else if hv > a.1 {
+                    hv - a.1
+                } else {
+                    0.0
+                };
+                let db = if hv < b.0 {
+                    b.0 - hv
+                } else if hv > b.1 {
+                    hv - b.1
+                } else {
+                    0.0
+                };
+                da.total_cmp(&db)
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        band_holes[best].push(h.clone());
+    }
+    let mut out = Vec::with_capacity(bands.len());
+    for (idx, (_, _, pair)) in bands.into_iter().enumerate() {
+        out.push(build_periodic_u_band_region(
+            surf,
+            &pair,
+            &band_holes[idx],
+            opts,
+            local_vertices,
+        )?);
+    }
+    Ok(out)
+}
+
 fn build_periodic_u_band_region(
     surf: &EntityKind,
     u_loops: &[ProjectedLoop],
@@ -1546,9 +1745,42 @@ fn classify_outer_and_hole_uv_loops(
     let mut depth: Vec<usize> = vec![0; n];
 
     for i in 1..n {
-        let probe = loops[i][0].uv;
+        let li = &loops[i];
+        // Collect multiple probes (centroid + evenly spaced edge midpoints) so a
+        // vertex touching a parent boundary cannot misclassify containment.
+        let mut probes: Vec<[f64; 2]> = Vec::with_capacity(9);
+        if !li.is_empty() {
+            let cx = li.iter().map(|v| v.uv[0]).sum::<f64>() / (li.len() as f64);
+            let cy = li.iter().map(|v| v.uv[1]).sum::<f64>() / (li.len() as f64);
+            probes.push([cx, cy]);
+            let step = (li.len() / 8).max(1);
+            let mut k = 0;
+            while k < li.len() && probes.len() < 9 {
+                let a = li[k].uv;
+                let b = li[(k + 1) % li.len()].uv;
+                probes.push([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]);
+                k += step;
+            }
+        }
         for j in (0..i).rev() {
-            if point_inside_uv_polygon(&loops[j], probe) {
+            let mut inside_votes = 0usize;
+            let mut outside_votes = 0usize;
+            for &probe in &probes {
+                if min_dist_to_loop_edges(&loops[j], probe) <= 1e-9 {
+                    continue;
+                }
+                if point_inside_uv_polygon(&loops[j], probe) {
+                    inside_votes += 1;
+                } else {
+                    outside_votes += 1;
+                }
+            }
+            let is_inside = if inside_votes + outside_votes > 0 {
+                inside_votes > outside_votes
+            } else {
+                point_inside_uv_polygon(&loops[j], li[0].uv)
+            };
+            if is_inside {
                 if parent[i].is_none() {
                     parent[i] = Some(j);
                 }
